@@ -31,8 +31,10 @@ def test_the_lane_asks_for_a_fresh_turn_without_memory():
 
 def test_the_app_resolves_a_false_write_memory_to_false():
     from agents import server
-    body = SimpleNamespace(write_memory=False, user_id="smoke")
-    request = SimpleNamespace(state=SimpleNamespace(user=None, session=None))
+    # The user comes from the admitted request, never the body (audit 1202, 01/F2).
+    body = SimpleNamespace(write_memory=False, user_id="not-used")
+    request = SimpleNamespace(state=SimpleNamespace(
+        user=SimpleNamespace(user_id="smoke"), session=None))
     with patch("agents.auth.forwarding.user_access_token_from_session",
                return_value=None):
         _user, user_id, write_memory, _token = server._ask_stream_identity(

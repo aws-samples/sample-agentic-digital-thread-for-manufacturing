@@ -23,7 +23,7 @@ import pytest
 import agents.connection_resolver as cr
 import agents.onboard as onboard
 import agents.onboard_agent as oa
-from tests.unit._chat_removal import removed_by_the_chat  # noqa: E402
+from tests.unit._chat_removal import removed_by_the_chat, user_confirmed  # noqa: E402
 from agents.catalog import SystemCatalog
 from tests.unit.test_connect_new_system_custom_types import (  # noqa: F401 - fixtures
     CONN_ARN, SID, _register_pg, cat, no_dns, secrets)
@@ -96,7 +96,7 @@ def test_a_registered_user_system_is_not_removed_from_the_chat(cat, env, secrets
     from agents.onboarding_session import SessionNotFoundError
     env.session.get_session.side_effect = SessionNotFoundError(SID)
     _register_pg()
-    res = oa.reset_system(SID)
+    res = user_confirmed(oa.reset_system, SID)
     assert res.get("reason") == "remove_in_app" and "Remove registration" in res["error"], res
     assert cat.get(SID) is not None and CONN_ARN in secrets
     assert env.sm.deleted == [] and env.removed == []
@@ -119,7 +119,7 @@ def test_a_failed_deletion_removes_nothing(cat, env):
 def test_in_the_runtime_container_nothing_is_removed(cat, env, monkeypatch):
     _onboarded(cat, env)
     monkeypatch.setenv("SYSTEM_ID", "onboarding")
-    res = oa.reset_system(SID)
+    res = user_confirmed(oa.reset_system, SID)
     assert res.get("reason") == "remove_in_app", res
     assert env.sm.deleted == [] and env.removed == [] and cat.get(SID) is not None
 
@@ -150,6 +150,6 @@ def test_guard_secrets_that_are_not_this_registrations_are_never_touched(
     fresh = SystemCatalog([entry])
     for mod in (onboard, oa):
         monkeypatch.setattr(mod, "catalog", fresh)
-    res = oa.reset_system(sid)
+    res = user_confirmed(oa.reset_system, sid)
     assert env.sm.deleted == [], (case, res)
     assert arn  # the case's secret stayed in place

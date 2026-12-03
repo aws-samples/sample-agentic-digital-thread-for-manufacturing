@@ -255,6 +255,7 @@ def _credentials(mp):
 def _verify_pg(mp):
     import agents.onboard as ob
     mp.setattr(ob.pgdriver, "connect", _boom)
+    mp.setattr("agents.connection_security.validate_connection_target", lambda *a, **k: "")
     tables, total, err = ob._verify_pg_reachability(
         "postgresql://u:p@db.example.com/x", "erp")
     return {"tables": tables, "total": total, "error": err}, err
@@ -286,6 +287,7 @@ def _discover_postgres(mp):
     from agents import pgdriver
     import agents.onboard_agent as oa
     mp.setattr(pgdriver, "connect", _boom)
+    mp.setattr("agents.connection_security.validate_connection_target", lambda *a, **k: "")
     mp.setattr(oa, "_discover_postgres_dsn",
                lambda _e, _r: ("postgresql://u:p@db.example.com/x", "erp"))
     out = oa._discover_postgres({"id": "erp"}, {})

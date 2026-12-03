@@ -141,6 +141,8 @@ def _persist_value_mapping(
             query_context=reason_text[:500],
             proposed_type="value_mapping",
             source="agent",
+            # A steward always decides: never auto-accepted (audit 1202, 03/F7).
+            provenance=self_learning.ORCHESTRATOR_TOOL_PROVENANCE,
             method=(method or "").strip(),
             reason=reason_text[:500],
         )
@@ -274,6 +276,7 @@ def save_correlation(
         query_context=f"Auto-analysis: {narrative}"[:500],
         proposed_type="insight",
         source="agent",
+        provenance=self_learning.ORCHESTRATOR_TOOL_PROVENANCE,  # audit 1202, 03/F7
     )
     return json.dumps({"status": "logged", "mapping_id": mapping_id, "type": "insight"})
 

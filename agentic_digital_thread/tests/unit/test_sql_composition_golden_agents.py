@@ -160,7 +160,7 @@ def test_form_pairing_sets_the_search_path_before_its_read(monkeypatch):
 
 def test_preflight_reads_one_row_of_each_table_by_quoted_name(monkeypatch):
     cursor = Cursor(rows=[("quality_checks",), ("work_orders",)], one=(2,))
-    monkeypatch.setattr(pgdriver, "connect", lambda conn_str, **kw: Conn(cursor))
+    monkeypatch.setattr(pgdriver, "connect", lambda *a, **kw: Conn(cursor))
     monkeypatch.setattr("agents.connection_security.validate_connection_target", lambda *a, **k: "")
     onboard_preflight._pf_postgres({"connection_string": "postgresql://x", "schema": "erp_data"},
                                    "erp", time.monotonic() + 300)

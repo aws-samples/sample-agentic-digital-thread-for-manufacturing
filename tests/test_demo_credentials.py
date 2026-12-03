@@ -71,6 +71,16 @@ def test_override_yields_a_digest_not_the_value(key):
     assert trigger.startswith("sha256:") and len(trigger) == len("sha256:") + 16
 
 
+@pytest.mark.parametrize("key", ["demo_password", "highbyte_password"])
+@pytest.mark.parametrize("value", ["Sh0rt-pass", "alllowercase-12345", "ALLUPPER-123456",
+                                   "No-Digits-Here-At-All"])
+def test_an_override_the_pool_would_refuse_is_refused_at_synth(key, value):
+    """The adt-app pool needs 12 characters with upper, lower and a digit
+    (audit 04/#8); an override that misses one fails at synth, not mid-deploy."""
+    with pytest.raises(ValueError, match="demo password override"):
+        get_demo_password(cdk.App(context={key: value}))
+
+
 def test_digest_is_stable_and_password_sensitive():
     assert password_trigger_digest("a") == password_trigger_digest("a")
     assert password_trigger_digest("a") != password_trigger_digest("b")

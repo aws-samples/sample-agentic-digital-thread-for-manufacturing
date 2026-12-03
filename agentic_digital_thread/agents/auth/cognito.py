@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import threading
 import time
 from base64 import b64encode
 from dataclasses import dataclass, field
@@ -20,6 +21,42 @@ from agents.config import get_config
 # JWKS cache: {url: (keys, fetched_at)}
 _jwks_cache: dict[str, tuple[list, float]] = {}
 _JWKS_TTL = 3600
+
+# Short-lived cache of the two Cognito admin lookups the middleware makes per
+# request (email and groups), keyed by pool and verified user. A group change
+# takes effect within this many seconds (audit 1202, 01/F5).
+IDENTITY_CACHE_TTL_SECONDS = 60.0
+_IDENTITY_CACHE_MAX = 10_000
+_identity_cache: dict[tuple, tuple[float, object]] = {}
+_identity_cache_lock = threading.Lock()
+_MISS = object()
+
+
+def _identity_cache_get(key: tuple):
+    with _identity_cache_lock:
+        entry = _identity_cache.get(key)
+        if entry is None or time.monotonic() >= entry[0]:
+            _identity_cache.pop(key, None)
+            return _MISS
+        return entry[1]
+
+
+def _identity_cache_put(key: tuple, value) -> None:
+    now = time.monotonic()
+    with _identity_cache_lock:
+        if len(_identity_cache) >= _IDENTITY_CACHE_MAX:
+            for k in [k for k, (exp, _v) in _identity_cache.items() if now >= exp]:
+                _identity_cache.pop(k, None)
+            while len(_identity_cache) >= _IDENTITY_CACHE_MAX:
+                _identity_cache.pop(next(iter(_identity_cache)))
+        _identity_cache[key] = (now + IDENTITY_CACHE_TTL_SECONDS, value)
+
+
+def clear_identity_cache() -> None:
+    """Drop every cached email and group lookup (tests, and after a change
+    that must apply at once)."""
+    with _identity_cache_lock:
+        _identity_cache.clear()
 
 
 class AuthenticationError(Exception):
@@ -222,6 +259,50 @@ class CognitoAuth:
             raise TokenValidationError(str(e)) from e
         return keys, claims
 
+    def _id_token_email(self, id_token: str, keys: list, issuer: str,
+                        sub: str) -> Optional[str]:
+        """The email of an id token that belongs to the SAME user as the
+        verified access token: signature, issuer, audience (this client),
+        expiry, ``token_use == "id"`` and ``sub`` all checked (audit 1202,
+        01/F5). Anything else gives None, never another user's email."""
+        try:
+            id_claims = jwt.decode(
+                id_token,
+                _signing_key(id_token, keys),
+                algorithms=["RS256"],
+                issuer=issuer,
+                audience=self.client_id,
+                options={"verify_iat": False},
+            )
+        except PyJWTError:
+            return None
+        if id_claims.get("token_use") != "id" or id_claims.get("sub") != sub:
+            return None
+        email = id_claims.get("email")
+        return email if isinstance(email, str) and email else None
+
+    def _pool_email(self, username: Optional[str], user_id: str) -> Optional[str]:
+        """The user's email from the pool (AdminGetUser), cached per ``sub``
+        for :data:`IDENTITY_CACHE_TTL_SECONDS`."""
+        key = ("email", self.user_pool_id, user_id)
+        hit = _identity_cache_get(key)
+        if hit is not _MISS:
+            return hit
+        email = None
+        try:
+            resp = self._client.admin_get_user(
+                UserPoolId=self.user_pool_id,
+                Username=username or user_id,
+            )
+            for attr in resp.get("UserAttributes", []):
+                if attr["Name"] == "email":
+                    email = attr["Value"]
+                    break
+        except Exception:  # nosec B110 - intentional fallback, no recovery action needed
+            return None
+        _identity_cache_put(key, email)
+        return email
+
     def validate_token(
         self, token: str, verify_exp: bool = True, id_token: Optional[str] = None
     ) -> UserInfo:
@@ -229,50 +310,54 @@ class CognitoAuth:
 
         user_id = claims["sub"]
         email = claims.get("email")
+        issuer = f"https://cognito-idp.{self.region}.amazonaws.com/{self.user_pool_id}"
 
         if id_token and not email:
-            try:
-                id_claims = jwt.decode(
-                    id_token,
-                    _signing_key(id_token, keys),
-                    algorithms=["RS256"],
-                    options={"verify_exp": False},
-                )
-                email = id_claims.get("email")
-            except PyJWTError:
-                pass
+            email = self._id_token_email(id_token, keys, issuer, user_id)
 
         username = claims.get("username") or claims.get("cognito:username")
 
         # Cognito groups from the access token (Task 1.3). The `cognito:groups`
-        # claim is a list of group names; absent → empty list. Additive: callers
-        # that ignore `groups` are unaffected, and is_admin semantics are
-        # unchanged (the middleware still derives admin via get_user_groups).
+        # claim is a list of group names; absent → empty list. The middleware
+        # replaces them with the pool lookup (get_user_groups), which is what
+        # every role and group decision reads.
         groups = claims.get("cognito:groups") or []
 
         # Last resort: look up email from Cognito user pool
         if not email and (username or user_id):
-            try:
-                resp = self._client.admin_get_user(
-                    UserPoolId=self.user_pool_id,
-                    Username=username or user_id,
-                )
-                for attr in resp.get("UserAttributes", []):
-                    if attr["Name"] == "email":
-                        email = attr["Value"]
-                        break
-            except Exception:  # nosec B110 - intentional fallback, no recovery action needed
-                pass
+            email = self._pool_email(username, user_id)
 
         return UserInfo(user_id=user_id, email=email, username=username, groups=groups,
                         expires_at=_epoch(claims.get("exp")),
                         issued_at=_epoch(claims.get("iat")))
 
     def get_user_groups(self, username: str) -> list[str]:
+        """The user's pool groups (AdminListGroupsForUser), cached per user
+        for :data:`IDENTITY_CACHE_TTL_SECONDS` so a busy page does not make
+        one Cognito admin call per request. ``username`` comes from a
+        verified token. A failed lookup raises and is never cached."""
+        key = ("groups", self.user_pool_id, username)
+        hit = _identity_cache_get(key)
+        if hit is not _MISS:
+            return list(hit)
         resp = self._client.admin_list_groups_for_user(
             Username=username, UserPoolId=self.user_pool_id
         )
-        return [g["GroupName"] for g in resp.get("Groups", [])]
+        groups = [g["GroupName"] for g in resp.get("Groups", [])]
+        _identity_cache_put(key, tuple(groups))
+        return groups
+
+    def revoke_refresh_token(self, refresh_token: str) -> None:
+        """Revoke a refresh token (Cognito RevokeToken). Cognito also stops
+        accepting the access and id tokens issued from it. Raises
+        :class:`AuthenticationError` on failure."""
+        kwargs = {"Token": refresh_token, "ClientId": self.client_id}
+        if self.client_secret:
+            kwargs["ClientSecret"] = self.client_secret
+        try:
+            self._client.revoke_token(**kwargs)
+        except Exception as e:
+            raise _auth_error(e) from e
 
     @staticmethod
     def is_admin(groups: list[str]) -> bool:

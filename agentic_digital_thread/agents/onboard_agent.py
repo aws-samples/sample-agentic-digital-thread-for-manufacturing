@@ -661,7 +661,10 @@ def _discover_postgres(entry: dict, resolved: dict) -> dict:
     validate_identifier(schema)
     conn = None
     try:
-        conn = pgdriver.connect(conn_str)
+        # Keyword arguments pinned to the validated address, never the raw
+        # DSN (audit 1202, 03/F4: a query-string hostaddr/port/sslkey).
+        from .connection_resolver import pg_connect_pinned
+        conn = pg_connect_pinned(conn_str)
         cur = conn.cursor(cursor_factory=pgdriver.RealDictCursor)
         cur.execute(
             "SELECT table_name FROM information_schema.tables "
@@ -1202,7 +1205,8 @@ def _discover_mcp(entry: dict, system_id: str = "") -> dict:
     (``builtin_highbyte.read_only_tools``): a tool it drops is neither sampled
     nor listed.
     """
-    from .builtin_highbyte import read_only_tools
+    from .builtin_highbyte import BUILTIN_ID
+    from .mcp_tool_policy import permitted_tools
 
     mcp_url = entry.get('connection_string', '')
     if not mcp_url:
@@ -1215,9 +1219,19 @@ def _discover_mcp(entry: dict, system_id: str = "") -> dict:
         headers = {'Content-Type': 'application/json', 'Accept': 'application/json',
                    **_mcp_auth_headers(token, auth_scheme)}
         logger.info(f"[_discover_mcp] Connecting to {mcp_url} (auth_scheme={auth_scheme}, has_token={bool(token)})")
-        tools = read_only_tools(system_id, _mcp_list_tools(mcp_url, headers),
-                                lambda t: t.get('name') if isinstance(t, dict) else None)
-        return {'tables': [_mcp_tool_table(mcp_url, headers, t) for t in tools[:20]]}
+        # Discovery CALLS each no-argument tool to sample it, so the same
+        # rule as the system agent applies first (audit 1202, 03/F3): a
+        # write tool is neither called nor listed; its name is reported in
+        # ``withheld_tools`` so an admin can allow it (allowed_tools).
+        listed = _mcp_list_tools(mcp_url, headers)
+        tools = permitted_tools(
+            system_id, listed, name=lambda t: t.get('name') if isinstance(t, dict) else None,
+            annotations=lambda t: t.get('annotations') if isinstance(t, dict) else None,
+            connection_config=cfg)
+        found = {'tables': [_mcp_tool_table(mcp_url, headers, t) for t in tools[:20]]}
+        withheld = [] if system_id == BUILTIN_ID else sorted(
+            str(t.get('name')) for t in listed if isinstance(t, dict) and t not in tools)
+        return {**found, 'withheld_tools': withheld} if withheld else found
     except Exception as e:
         return {'error': f'Failed to connect to MCP server at {mcp_url}: ' + public_error_text(
             e, "discover.mcp", default="not_reachable",
@@ -2200,7 +2214,7 @@ def reset_system(system_id: str) -> dict:
     return _reset_in_app(system_id)
 
 
-def _reset_in_app(system_id: str) -> dict:
+def _reset_in_app(system_id: str, *, confirmed: bool = False) -> dict:
     """``reset_system`` in the app process (also the app's own chat tool,
     ``onboard_chat_lifecycle.reset_system``).
 
@@ -2224,7 +2238,8 @@ def _reset_in_app(system_id: str) -> dict:
     removed from the chat; its chat onboarding is started over instead, or
     the chat's finished removal of it is reported
     (:func:`_start_over_not_onboarded`). A graph that cannot be read
-    refuses, with nothing changed."""
+    refuses, with nothing changed. The full removal waits on the user's
+    Confirm (:func:`_full_removal_once_confirmed`)."""
     from .onboard import (_provision_running, chat_removal_check, chat_removal_failure_answer,
                           start_removal_for_chat)
     running = chat_removal_check(system_id)
@@ -2242,7 +2257,19 @@ def _reset_in_app(system_id: str) -> dict:
     if plan == RESET_STARTS_OVER:
         return _start_over_not_onboarded(system_id)
     return (chat_removal_failure_answer(system_id)
-            or start_removal_for_chat(system_id))
+            or _full_removal_once_confirmed(system_id, confirmed))
+
+
+def _full_removal_once_confirmed(system_id: str, confirmed: bool) -> dict:
+    """The chat's full removal of an onboarded system: started only with
+    ``confirmed`` (the user's own Confirm on the chat's card,
+    ``onboard_pending_actions.confirm``; audit 1202, 03/F8). Without it
+    nothing is removed and the answer says it waits on the user."""
+    from .onboard import start_removal_for_chat
+    if not confirmed:
+        from .onboard_pending_actions import REMOVE, needs_confirmation
+        return needs_confirmation(REMOVE, system_id)
+    return start_removal_for_chat(system_id)
 
 
 #: What reset_system does with a system, by its System node

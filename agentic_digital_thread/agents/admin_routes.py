@@ -538,6 +538,7 @@ def _parse_connection_body(body: dict, connection_type: str, *, existing: dict |
     ct = (connection_type or "").lower()
     non_secret, secret, err = _split_body_fields(body, cr)
     err = (err or _take_athena_workgroup(body, ct, non_secret, stored_type)
+           or _take_mcp_allowed_tools(body, ct, non_secret, stored_type)
            or _check_body_schemes(non_secret, cr)
            or (_check_mcp_auth_scheme(non_secret) if user_mcp else None))
     if err:
@@ -584,6 +585,27 @@ def _take_athena_workgroup(body: dict, ct: str, non_secret: dict,
             return ("'workgroup' must be an Athena workgroup name: 1 to 128 letters, "
                     "digits, '.', '_' or '-'")
         non_secret[_ATHENA_WORKGROUP_FIELD] = value
+    return None
+
+
+def _take_mcp_allowed_tools(body: dict, ct: str, non_secret: dict,
+                            stored_type: str) -> str | None:
+    """Put a submitted ``allowed_tools`` (the MCP tools this system's agent
+    may call, ``mcp_tool_policy``; audit 1202, 03/F3) into ``non_secret`` for
+    an MCP Server system registered and edited as one. ``null`` or ``[]``
+    clears the list (the agent then keeps the tools the server marks
+    read-only). Ignored for every other type. The error for a value that is
+    not a list of tool names."""
+    if ct != "mcp server" or (stored_type or "").lower() != "mcp server":
+        return None
+    from .mcp_tool_policy import ALLOWED_TOOLS_KEY, validate_allowed_tools
+    for key, value in body.items():
+        if str(key).lower() != ALLOWED_TOOLS_KEY:
+            continue
+        names, err = validate_allowed_tools(value)
+        if err:
+            return err
+        non_secret[ALLOWED_TOOLS_KEY] = names
     return None
 
 
@@ -1277,6 +1299,9 @@ def _current_secret_unreadable(system_id: str, actor: str):
 _ARN_SOURCED_EDITABLE_FIELDS = frozenset({
     "connection_type",   # must equal the registered type (checked below)
     "name", "description", "query_guidance", "capabilities",
+    # Which MCP tools the agent may call: narrows what it does with the
+    # secret, never where the secret is sent (audit 1202, 03/F3).
+    "allowed_tools",
 })
 
 
@@ -3086,7 +3111,9 @@ def install_concept_pack(pack_id: str, request: Request):
     npdir = _neptune_dir()
     path = os.path.join(npdir, _PACK_FILES[pack_id]) if npdir else ""
     if not path or not os.path.exists(path):
-        raise HTTPException(status_code=500, detail=f"Pack file missing on server: {path}")
+        # The path stays in the server log, never in the reply (audit 1202, 05/#6).
+        logger.error("concept pack %s: file missing on server: %s", pack_id, path)
+        raise HTTPException(status_code=500, detail="Concept pack file is missing on the server.")
 
     from agents.db import neptune_write
     inserted = 0

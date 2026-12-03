@@ -13,6 +13,7 @@ working unchanged. See ADR 0008.
 """
 
 import ipaddress
+import os
 import re
 import socket
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -35,7 +36,8 @@ _LINK_LOCAL_V4 = ipaddress.ip_network("169.254.0.0/16")
 _LINK_LOCAL_V6 = ipaddress.ip_network("fe80::/10")
 # Address ranges/IPs a connection target must never resolve to (SSRF guard).
 # Link-local covers the IMDS endpoints, but the explicit IPs are kept for clarity.
-# Loopback and RFC1918 are intentionally NOT denied (local probes / in-VPC targets).
+# RFC1918 is intentionally NOT denied (in-VPC targets); loopback is denied only
+# in a deployed app (see deployed_rules), local probes keep it.
 _DENIED_NETWORKS = (_LINK_LOCAL_V4, _LINK_LOCAL_V6)
 _DENIED_IPS = frozenset({
     ipaddress.ip_address("169.254.169.254"),  # AWS/GCP/Azure IMDS (IPv4)
@@ -181,6 +183,42 @@ def _embedded_ipv4s(ip: "ipaddress._BaseAddress") -> list:
     return out
 
 
+#: Set on the app task (a deployed app has a Cognito pool, the same test as
+#: ``AppConfig.has_cognito``); read from the environment so this module stays
+#: import-light. ``ADT_DENY_LOCAL_TARGETS=true`` turns the deployed rules on
+#: anywhere else (a runtime, a test).
+_DEPLOYED_MARKER_ENV = "COGNITO_USER_POOL_ID"
+_DENY_LOCAL_ENV = "ADT_DENY_LOCAL_TARGETS"
+#: The VPC's IPv4 CIDR blocks, comma separated (set by the stack on the app
+#: task). The Amazon DNS resolver answers at each block's base address plus
+#: two; a connector has no reason to talk to it.
+VPC_CIDRS_ENV = "ADT_VPC_CIDRS"
+
+
+def deployed_rules() -> bool:
+    """Whether the deployed-only denials apply (audit 1202, 03/F5): loopback
+    and the VPC resolver are refused in a deployed app, where no connector
+    target lives on the task itself. Local development keeps loopback."""
+    if os.environ.get(_DENY_LOCAL_ENV, "").strip().lower() == "true":
+        return True
+    return bool(os.environ.get(_DEPLOYED_MARKER_ENV, "").strip())
+
+
+def _vpc_resolver_addresses() -> frozenset:
+    out = set()
+    for block in os.environ.get(VPC_CIDRS_ENV, "").split(","):
+        block = block.strip()
+        if not block:
+            continue
+        try:
+            net = ipaddress.ip_network(block, strict=False)
+        except ValueError:
+            continue
+        if net.version == 4 and net.num_addresses > 2:
+            out.add(net.network_address + 2)
+    return frozenset(out)
+
+
 def _is_denied_address(addr: "ipaddress._BaseAddress") -> bool:
     """Return True if a single (already-normalized) address must be blocked.
 
@@ -189,10 +227,15 @@ def _is_denied_address(addr: "ipaddress._BaseAddress") -> bool:
     link-local (169.254.0.0/16, fe80::/10), the IMDS IPs, and anything else that
     is NOT global (e.g. other reserved/non-global ranges) — closing the gap where
     a non-global address slips through because it isn't an explicit deny entry.
+    In a deployed app (:func:`deployed_rules`) loopback and the VPC resolver
+    (:data:`VPC_CIDRS_ENV`) are refused too (audit 1202, 03/F5); RFC1918 stays
+    allowed, because the workshop onboards in-VPC databases and services.
     """
     if addr in _DENIED_IPS:                       # IMDS (IPv4 + IPv6)
         return True
     if addr.is_link_local:                         # 169.254.0.0/16 and fe80::/10  # attribute/property access, not a function call  # nosemgrep: is-function-without-parentheses
+        return True
+    if deployed_rules() and (addr.is_loopback or addr in _vpc_resolver_addresses()):  # nosemgrep: is-function-without-parentheses
         return True
     if _is_local_address(addr):                    # allowed: local dev probes, in-VPC private
         return False

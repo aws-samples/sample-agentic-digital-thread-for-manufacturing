@@ -191,6 +191,15 @@ export type FlowEntry =
       /** What a stored answer says still uses the old credentials. */
       note?: string;
     }
+  /** A destructive chat action waiting on the user's own Confirm (security
+   * audit 1202, 03/F8): the `confirmation` SSE event's card. */
+  | {
+      id: number;
+      kind: 'actionConfirmation';
+      card: ActionConfirmationCard;
+      status: 'pending' | 'working' | 'confirmed' | 'cancelled' | 'failed';
+      resultText?: string;
+    }
   | { id: number; kind: 'cta'; sysName: string }
   /** Pre-map probe pause (T-H). NOT in COLLAPSIBLE: runProbeStep removes the
    * entry on continue (a collapsed remount would re-fire the probe fetch). */
@@ -798,6 +807,32 @@ export function setCredentialFormStatus(
 ): void {
   updateEntry(id, (e) =>
     e.kind === 'credentialForm' ? { ...e, status, errorText, note } : e,
+  );
+}
+
+/** The `confirmation` SSE event's data: what the chat wants to do and the
+ * id of the pending action only the signed-in user can confirm. */
+export interface ActionConfirmationCard {
+  action_id: string;
+  kind: string;
+  system_id: string;
+  system_name: string;
+  title: string;
+  detail: string;
+  confirm_label: string;
+}
+
+export function appendActionConfirmation(card: ActionConfirmationCard): number {
+  return append({ id: newEntryId(), kind: 'actionConfirmation', card, status: 'pending' });
+}
+
+export function setActionConfirmationStatus(
+  id: number,
+  status: 'pending' | 'working' | 'confirmed' | 'cancelled' | 'failed',
+  resultText?: string,
+): void {
+  updateEntry(id, (e) =>
+    e.kind === 'actionConfirmation' ? { ...e, status, resultText } : e,
   );
 }
 

@@ -228,9 +228,12 @@ def test_edge_off_strips_on_the_default_behavior(edge_off):
     default = config["DefaultCacheBehavior"]
     assert default["FunctionAssociations"] == _strip_association(lid)
     assert "LambdaFunctionAssociations" not in default
-    # The default behavior serves every path: no other behavior exists that
-    # could carry /api/* past the function.
-    assert config.get("CacheBehaviors", []) == []
+    # The default behavior serves every path but the i3X explorer's (its own
+    # response headers policy, audit 04/#7), which strips the header too:
+    # no behavior carries it past the function.
+    behaviors = config.get("CacheBehaviors", [])
+    assert [b["PathPattern"] for b in behaviors] == ["/i3x-explorer*"]
+    assert behaviors[0]["FunctionAssociations"] == _strip_association(lid)
 
 
 def test_edge_on_strips_on_the_api_behavior_only(edge_on):
@@ -245,8 +248,10 @@ def test_edge_on_strips_on_the_api_behavior_only(edge_on):
     api = behaviors.pop("/api/*")
     assert api["FunctionAssociations"] == _strip_association(lid)
     assert "LambdaFunctionAssociations" not in api
+    # /i3x-explorer* runs CheckAuth like the default (audit 04/#7 gave it its
+    # own response headers policy), so it cannot carry a function either.
     assert set(behaviors) == {
-        "/health", "/js/vendor/*", "/parseauth", "/refreshauth", "/signout"}
+        "/health", "/js/vendor/*", "/parseauth", "/refreshauth", "/signout", "/i3x-explorer*"}
     for pattern, behavior in behaviors.items():
         assert "FunctionAssociations" not in behavior, pattern
 

@@ -241,15 +241,17 @@ def test_discover_postgres_without_body_dsn_connects_to_the_registration(
     _register_pg()
     seen = []
 
-    def _connect(dsn, *a, **k):
-        seen.append(dsn)
+    def _connect(*a, **k):
+        # Keyword arguments, never the raw DSN (audit 1202, 03/F4).
+        k.pop("hostaddr", None)
+        seen.append(k)
         raise RuntimeError("stop after connect")
     monkeypatch.setattr(onboard.pgdriver, "connect", _connect)
     body = DiscoverRequest(system_id=SID, connection_type="PostgreSQL")
     with pytest.raises(RuntimeError, match="stop after connect"):
         import asyncio
         asyncio.run(onboard._discover_postgres_schema(body, SID, "", "lims", "PostgreSQL"))
-    assert seen == [DSN]
+    assert seen == [cr.pg_connect_kwargs(DSN)]
 
 
 def test_mcp_discover_of_a_registration_never_uses_the_highbyte_bootstrap(

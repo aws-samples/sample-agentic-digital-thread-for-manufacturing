@@ -57,11 +57,13 @@ from stacks._account_arns import (
 )
 from stacks._bedrock_access import bedrock_marketplace_auto_subscribe_statement, mantle_inference_statements
 from stacks._edge_auth import (
+    EDGE_REFRESH_TOKEN_VALIDITY,
     ExternalOidcConfig,
     create_edge_oauth_client,
     create_external_oidc_provider,
 )
 from stacks._graph_access import graph_data_plane_statement
+from stacks._identity_claim_key import create_identity_claim_key
 from stacks import _model_allowlist
 from stacks import _workshop_models
 from stacks._quick_gateway_auth import (
@@ -69,7 +71,7 @@ from stacks._quick_gateway_auth import (
     create_quick_service_client,
     quick_gateway_auth_props,
 )
-from stacks._demo_credentials import get_demo_password
+from stacks._demo_credentials import DEMO_PASSWORD_MIN_LENGTH, get_demo_password
 
 # NOTE (Cedar not attached): the query gateway is CUSTOM_JWT with NO
 # declarative Cedar policy engine. A declarative-in-stack Cedar layer is not
@@ -130,6 +132,17 @@ MEMORY_EXTRACTION_MODEL_ENV = "MEMORY_EXTRACTION_MODEL"
 #: (deploy.sh reads SSM /adt/llm-memory-model into it): a model id or family
 #: of model_catalog.MEMORY_EXTRACTION_FAMILIES, resolved for the stack's Region.
 MEMORY_EXTRACTION_MODEL_CONTEXT = "memory_extraction_model"
+
+#: Secret NAME prefixes the shared AgentCore runtime role may read
+#: (GetSecretValue on ``secret:<prefix>*``). Each is a path the app or the
+#: AgentCore service writes for the runtimes; see
+#: AgentCoreStack._runtime_secret_read_statements.
+RUNTIME_SECRET_NAME_PREFIXES = (
+    "adt/agent-config/",
+    "adt/conn/",
+    "adt/systems/",
+    "bedrock-agentcore",
+)
 
 #: Region an account-agnostic synth resolves for when it was given no
 #: ``region`` context (package.py always passes one; its default is us-east-1).
@@ -239,6 +252,7 @@ class AgentCoreStack(Stack):
         edge_auth_enabled: bool = False,
         external_oidc: Optional[ExternalOidcConfig] = None,
         quick_oidc: Optional[QuickOidcConfig] = None,
+        local_login_enabled: bool = True,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, description="ADT - AgentCore Gateway, ECR repo, Cognito M2M, IAM roles", **kwargs)
@@ -257,13 +271,13 @@ class AgentCoreStack(Stack):
         #     (resolved by stacks/_quick_gateway_auth.resolve_quick_oidc, which
         #     rejects it without quick_api_enabled). None ⇒ Cognito service auth.
         self.quick_oidc = quick_oidc
+        self.local_login_enabled = local_login_enabled  # _harden_app_sign_in
 
-        # --- ECR repo for the system agent container ---
+        # --- ECR repo + AgentCore runtime roles, image pull, claim key ---
         self._build_ecr_repo()
-        # --- IAM role for AgentCore Runtime ---
         self._build_runtime_role()
-        self.agent_repo.grant_pull(self.runtime_role)
         self._grant_cross_account_assume()
+        self._build_identity_claim_key()
         # --- AgentCore Memory (see the step comments below) ---
         self._build_memory_execution_role()
         self._build_memory()
@@ -290,6 +304,7 @@ class AgentCoreStack(Stack):
         service-client retirement is applied here for the same reason.
         """
         self._create_app_cognito()
+        self._harden_app_sign_in()
         self._retire_original_service_client()
         _pin_domain_to_account(
             self.adt_app_domain,
@@ -350,8 +365,32 @@ class AgentCoreStack(Stack):
         Statement ORDER is template-visible — the helpers below are spliced in
         the original statement order; do not reorder them.
         """
-        self.runtime_role = iam.Role(
-            self, "RuntimeRole",
+        self.runtime_role = self._new_runtime_role("RuntimeRole")
+        # The adt_orchestrator runtime's own role (audit 04/#4): the same
+        # grants as the shared role, which every system-agent, query-bridge
+        # and knowledge-graph runtime keeps, plus kms:Sign on the
+        # identity-claim key (_build_identity_claim_key). The orchestrator
+        # mints the ADR-0049 claims the system agents verify, so only this
+        # role may sign them; the system agents can only verify. deploy.sh
+        # creates the orchestrator with it (OrchestratorRuntimeRoleArn).
+        # Every grant this stack makes to the shared role goes to both
+        # (runtime_roles); the per-system grants other stacks make (the
+        # query bridge's x-quick-auth token, dataset-ref writes, the Tulip
+        # and 42Q seat secrets) stay on the shared role only.
+        self.orchestrator_runtime_role = self._new_runtime_role("OrchestratorRuntimeRole")
+        self.runtime_roles = (self.runtime_role, self.orchestrator_runtime_role)
+
+    def _new_runtime_role(self, construct_id: str) -> iam.Role:
+        """One AgentCore runtime role with the shared inline policy (built
+        afresh per role: a statement object belongs to one document).
+
+        No checkov skip on these roles: the Workshop Studio scanner counts
+        every skip in its rule set as a finding (stacks/_checkov_skips.py).
+        The ENI, log and Mantle inference writes are scoped to this account;
+        what stays on '*' is the Mantle bearer-token call, X-Ray telemetry,
+        describes and SiteWise reads (no resource types)."""
+        return iam.Role(
+            self, construct_id,
             assumed_by=iam.ServicePrincipal("bedrock-agentcore.amazonaws.com"),
             inline_policies={
                 "AgentCorePolicy": iam.PolicyDocument(statements=[
@@ -366,11 +405,12 @@ class AgentCoreStack(Stack):
                 ]),
             },
         )
-        # No checkov skip on this role: the Workshop Studio scanner counts
-        # every skip in its rule set as a finding (stacks/_checkov_skips.py).
-        # The ENI, log and Mantle inference writes are scoped to this
-        # account; what stays on '*' is the Mantle bearer-token call, X-Ray
-        # telemetry, describes and SiteWise reads (no resource types).
+
+    def _add_to_runtime_roles(self, statement_factory) -> None:
+        """Add the statement ``statement_factory()`` builds to every runtime
+        role (one fresh statement per role)."""
+        for role in self.runtime_roles:
+            role.add_to_policy(statement_factory())
 
     def _runtime_tracing_statements(self) -> list[iam.PolicyStatement]:
         return [
@@ -457,14 +497,22 @@ class AgentCoreStack(Stack):
     def _runtime_secret_read_statements(self) -> list[iam.PolicyStatement]:
         return [
             iam.PolicyStatement(
-                # Scope to only the secrets the runtimes actually read:
-                #  - adt*  : per-system connection-config secrets created
-                #    at runtime by agent_manager (adt/agent-config/<id>)
-                #    and per-system connection secrets (adt/conn/<id>,
-                #    e.g. the HighByte MCP token at conn/highbyte, read by catalog.py
-                #    / connection_resolver — ADR 0008 node-only).
+                # Scope to only the secrets the runtimes actually read, by
+                # exact name prefix (RUNTIME_SECRET_NAME_PREFIXES):
+                #  - adt/agent-config/* : per-system runtime config secrets
+                #    the app writes (agent_manager) and a system runtime reads
+                #    at start (runtime_app._resolve_runtime_connection_config).
+                #  - adt/conn/*, adt/systems/* : per-system connection
+                #    secrets (the HighByte MCP token at adt/conn/highbyte, read
+                #    by catalog.py / connection_resolver, ADR 0008 node-only).
                 #  - bedrock-agentcore* : AgentCore gateway/identity OAuth secrets
                 #    consumed during gateway-to-runtime auth.
+                # Never adt* (audit 04/#4): that also matched the demo Admin
+                # password (adt-demo-password), the Quick connector's client
+                # secret (adt-quick-client-secret), the Tulip credentials and
+                # any unrelated adt-prefixed secret in a shared account. The
+                # x-quick-auth token is granted by exact ARN to the roles that
+                # call it (ADTComputeStack.wire_quick_bridge_token_ref).
                 # NOT the demo database owner secrets (AdtDbSecret* /
                 # DatabaseSecret*): a system agent for a schema of a database
                 # ADT provisions connects with that schema's read-only login,
@@ -477,8 +525,8 @@ class AgentCoreStack(Stack):
                 # "ErpDbReaders…"): no runtime can read an owner login.
                 actions=["secretsmanager:GetSecretValue"],
                 resources=[
-                    f"arn:aws:secretsmanager:{self.region}:{self.account}:secret:adt*",
-                    f"arn:aws:secretsmanager:{self.region}:{self.account}:secret:bedrock-agentcore*",
+                    f"arn:aws:secretsmanager:{self.region}:{self.account}:secret:{prefix}*"
+                    for prefix in RUNTIME_SECRET_NAME_PREFIXES
                 ],
             ),
         ]
@@ -644,7 +692,26 @@ class AgentCoreStack(Stack):
         # Optional cross-account data onboarding (docs/cross-account-onboarding.md):
         # the ONE caller-side grant lives in stacks/_cross_account.py and is a
         # no-op when the deploy provides no `crossAccountDataRoleArn`.
-        grant_cross_account_assume(self, self.runtime_role)
+        for role in self.runtime_roles:
+            self.agent_repo.grant_pull(role)
+            grant_cross_account_assume(self, role)
+
+    def _build_identity_claim_key(self) -> None:
+        """The asymmetric KMS key that signs the ADR-0049 identity claims.
+
+        ECC_NIST_P256 / SIGN_VERIFY: the private key never leaves KMS, so a
+        role with only kms:GetPublicKey can verify a claim but never mint one
+        (agents/auth/identity_claim.py). Sign: the orchestrator runtime role
+        here; the app task role and the Quick-gateway interceptor only in the
+        delegated-token mode (ADTComputeStack, stacks/_quick_gateway_auth.py).
+        GetPublicKey: the shared runtime role (every system agent verifies).
+        It replaces the shared HMAC secret adt/identity-claim-key, which no
+        role reads any more (deploy.sh schedules it for deletion).
+        """
+        self.identity_claim_key = create_identity_claim_key(self)
+        self.identity_claim_key.grant(self.orchestrator_runtime_role, "kms:Sign")
+        for role in self.runtime_roles:
+            self.identity_claim_key.grant(role, "kms:GetPublicKey")
 
     # =====================================================================
     # AgentCore Memory (Task 0.A)
@@ -824,20 +891,18 @@ class AgentCoreStack(Stack):
         # in scope. The orchestrator writes conversation turns (CreateEvent) and
         # reads short-term events / long-term extracted records (records live
         # under sub-paths of the memory ARN, hence the f"{arn}/*" resource).
-        self.runtime_role.add_to_policy(
-            iam.PolicyStatement(
-                actions=[
-                    "bedrock-agentcore:CreateEvent",
-                    "bedrock-agentcore:ListEvents",
-                    "bedrock-agentcore:RetrieveMemoryRecords",
-                    "bedrock-agentcore:ListMemoryRecords",
-                ],
-                resources=[
-                    self.memory_arn,
-                    f"{self.memory_arn}/*",
-                ],
-            )
-        )
+        self._add_to_runtime_roles(lambda: iam.PolicyStatement(
+            actions=[
+                "bedrock-agentcore:CreateEvent",
+                "bedrock-agentcore:ListEvents",
+                "bedrock-agentcore:RetrieveMemoryRecords",
+                "bedrock-agentcore:ListMemoryRecords",
+            ],
+            resources=[
+                self.memory_arn,
+                f"{self.memory_arn}/*",
+            ],
+        ))
 
         # ListMemories is granted account-wide (resource "*") in a SEPARATE
         # statement because the action does not support resource-level scoping
@@ -847,12 +912,10 @@ class AgentCoreStack(Stack):
         # primary in both cloud and local modes). The data-plane actions above
         # remain scoped to this stack's concrete memory ARN, so the broad scope
         # here only covers enumeration, not read/write of conversation data.
-        self.runtime_role.add_to_policy(
-            iam.PolicyStatement(
-                actions=["bedrock-agentcore:ListMemories"],
-                resources=["*"],
-            )
-        )
+        self._add_to_runtime_roles(lambda: iam.PolicyStatement(
+            actions=["bedrock-agentcore:ListMemories"],
+            resources=["*"],
+        ))
 
     # =====================================================================
     # Cognito User Pool for M2M (outbound auth: gateway → runtime)
@@ -983,7 +1046,7 @@ class AgentCoreStack(Stack):
         # pool; without it _fetch_service_token -> _resolve_gateway_bearer ->
         # build_orchestrator raises AccessDeniedException and tokenless
         # invocations cannot reach any gateway tool.
-        self.runtime_role.add_to_policy(iam.PolicyStatement(
+        self._add_to_runtime_roles(lambda: iam.PolicyStatement(
             actions=["cognito-idp:DescribeUserPoolClient"],
             resources=[self.adt_user_pool.user_pool_arn],
         ))
@@ -993,7 +1056,7 @@ class AgentCoreStack(Stack):
         # prefix (see _pin_domain_to_account), so the guess would point at a
         # domain that does not exist and every background mint would fail
         # closed (orchestrator._resolve_app_domain_prefix).
-        self.runtime_role.add_to_policy(iam.PolicyStatement(
+        self._add_to_runtime_roles(lambda: iam.PolicyStatement(
             actions=["cognito-idp:DescribeUserPool"],
             resources=[self.adt_user_pool.user_pool_arn],
         ))
@@ -1161,6 +1224,12 @@ class AgentCoreStack(Stack):
                 CfnOutput(self, "QuickGatewayIdentityMode", value="external-oidc")
         CfnOutput(self, "EcrRepoUri", value=self.agent_repo.repository_uri)
         CfnOutput(self, "RuntimeRoleArn", value=self.runtime_role.role_arn)
+        CfnOutput(self, "OrchestratorRuntimeRoleArn", value=self.orchestrator_runtime_role.role_arn,
+                  description="IAM role of the adt_orchestrator runtime (the only runtime "
+                              "role that may sign identity claims; deploy.sh --role-arn)")
+        CfnOutput(self, "IdentityClaimKeyArn", value=self.identity_claim_key.key_arn,
+                  description="KMS key that signs ADR-0049 identity claims; deploy.sh "
+                              "passes it to the runtimes as SYSTEM_IDENTITY_CLAIM_SECRET_ARN")
         CfnOutput(self, "M2MUserPoolId", value=self.m2m_pool.user_pool_id)
         CfnOutput(self, "M2MClientId", value=self.m2m_client.user_pool_client_id)
         CfnOutput(self, "M2MCognitoDiscoveryUrl", value=self.cognito_discovery_url)
@@ -1191,6 +1260,31 @@ class AgentCoreStack(Stack):
     # self.adt_app_client / self.adt_service_client, all created here.
 
     # ------------------------------------------------------------------
+    def _harden_app_sign_in(self) -> None:
+        """Audit 01/F3, 01/F4, on the CloudFormation resources so the long
+        _create_app_cognito body stays as it was (the password policy, audit
+        04/#8, is set on the pool itself):
+
+        * adt-app-client answers a failed sign-in the same for an unknown user
+          as for a wrong password, and its refresh tokens last as long as the
+          edge clients' (EDGE_REFRESH_TOKEN_VALIDITY) instead of 30 days;
+        * with local sign-in off (oidc_only without allow_local_login, app.py)
+          the client has only the refresh flow, so a local user cannot get a
+          token from Cognito with the public client id, and the shared ADT
+          Admin user (its custom resource, provider and function) is not
+          built. Turning it off in place deletes the user.
+        """
+        client = self.adt_app_client.node.default_child
+        client.add_property_override("PreventUserExistenceErrors", "ENABLED")
+        client.add_property_override(
+            "RefreshTokenValidity", int(EDGE_REFRESH_TOKEN_VALIDITY.to_minutes()))
+        client.add_property_override("TokenValidityUnits", {"RefreshToken": "minutes"})
+        if self.local_login_enabled:
+            return
+        client.add_property_override("ExplicitAuthFlows", ["ALLOW_REFRESH_TOKEN_AUTH"])
+        for construct_id in ("AdtDemoUser", "AdtCreateUserProvider", "AdtCreateUserLambda"):
+            self.node.try_remove_child(construct_id)
+
     def _create_app_cognito(self) -> None:
         """Cognito User Pool for the ADT app login (adt-app + ADT demo user).
 
@@ -1206,10 +1300,16 @@ class AgentCoreStack(Stack):
             self_sign_up_enabled=False,
             sign_in_aliases=cognito.SignInAliases(username=True),
             password_policy=cognito.PasswordPolicy(
-                min_length=8,
-                require_uppercase=False,
-                require_lowercase=False,
-                require_digits=False,
+                # At least 12 characters with upper and lower case and a
+                # digit (audit 04/#8). The generated demo password meets it:
+                # GenerateSecretString makes 16 characters and includes every
+                # character type it is not told to exclude, and it excludes
+                # only punctuation, which is why symbols are not required. An
+                # override is checked at synth (stacks/_demo_credentials.py).
+                min_length=DEMO_PASSWORD_MIN_LENGTH,
+                require_uppercase=True,
+                require_lowercase=True,
+                require_digits=True,
                 require_symbols=False,
             ),
             account_recovery=cognito.AccountRecovery.NONE,

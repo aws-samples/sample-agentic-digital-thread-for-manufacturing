@@ -10,19 +10,19 @@ Provisions:
 - Account assignment linking act user to permission set
 
 NOTE: IAM Identity Center must be enabled in the account before deploying this stack.
-The instance ARN and identity store ID are looked up at deploy time.
+The instance ARN and identity store ID are passed as CDK context.
 
-NOTE: MFA must be disabled manually in the Identity Center console:
-  Settings → Authentication → Multi-factor authentication → Configure → "Never"
-  This cannot be automated via CDK/CLI.
+Deploy this stack only in a dedicated demo account: it creates a user in the
+account's Identity Center directory and assigns it a permission set. Leave the
+instance's multi-factor authentication settings as they are; the demo user
+registers an MFA device at first sign-in like any other user.
 
-  ⚠️ WARNING — this setting applies to the ENTIRE IAM Identity Center instance
-  (every user in the account/organization), not just the demo user. Only do
-  this in a dedicated, disposable demo account. To revert, set the same
-  option back to "Every time they sign in (always-on)" or your previous
-  policy after the demo.
+The custom resource that creates the user deletes, on stack delete, only the
+user it created itself: it looks the user up by its fixed user name
+(DEMO_USERNAME) and deletes it only when that user's id is the one it
+recorded at create time. A user that already existed with that name is
+adopted for the account assignment and never deleted.
 
-Demo credentials: act / <demo-password>
 Start URL: https://<identity-store-id>.awsapps.com/start
 """
 
@@ -116,7 +116,9 @@ class ADTIdentityCenterStack(Stack):
             self, "ACTSSOUser",
             service_token=user_provider.service_token,
             properties={
-                "Username": "adt",
+                # Informational: the handler uses DEMO_USERNAME, never an
+                # event-supplied name.
+                "Username": DEMO_USERNAME,
                 "DisplayName": "ACT Demo User",
                 "Email": "adt@example.com",
             },
@@ -208,8 +210,34 @@ class ADTIdentityCenterStack(Stack):
         ))
 
     def _get_user_lambda_code(self) -> str:
-        return '''
-import json, boto3, os
+        return USER_LAMBDA_CODE.replace("__DEMO_USERNAME__", DEMO_USERNAME).replace(
+            "__ADOPTED_PREFIX__", ADOPTED_PREFIX)
+
+
+#: The one user name the custom resource creates, looks up and may delete.
+DEMO_USERNAME = "adt"
+#: Physical id prefix of a user that existed before the stack (never deleted).
+ADOPTED_PREFIX = "adopted-"
+
+#: The custom-resource handler. It never deletes a user id the event names:
+#: on Delete it looks up DEMO_USERNAME and deletes that user only when its id
+#: is the physical id recorded at create time (audit 04/#9). On Update it
+#: keeps the event's physical id, so CloudFormation never sends a Delete for
+#: an id the stack still uses.
+USER_LAMBDA_CODE = '''
+import boto3, os
+
+USERNAME = "__DEMO_USERNAME__"
+ADOPTED = "__ADOPTED_PREFIX__"
+
+
+def _user_id_by_name(id_store, store_id):
+    users = id_store.list_users(
+        IdentityStoreId=store_id,
+        Filters=[{"AttributePath": "UserName", "AttributeValue": USERNAME}],
+    ).get("Users") or []
+    return users[0]["UserId"] if users else None
+
 
 def handler(event, context):
     rt = event.get("RequestType")
@@ -217,38 +245,37 @@ def handler(event, context):
     instance_arn = os.environ["INSTANCE_ARN"]
     account_id = os.environ["ACCOUNT_ID"]
     pset_arn = os.environ["PERMISSION_SET_ARN"]
-    username = event.get("ResourceProperties", {}).get("Username", "adt")
     display_name = event.get("ResourceProperties", {}).get("DisplayName", "ACT Demo User")
     email = event.get("ResourceProperties", {}).get("Email", "adt@example.com")
 
     id_store = boto3.client("identitystore")
     sso_admin = boto3.client("sso-admin")
+    physical_id = event.get("PhysicalResourceId", "")
 
     if rt == "Delete":
-        physical_id = event.get("PhysicalResourceId", "")
-        if physical_id and physical_id != "sso-user-act":
-            try:
-                id_store.delete_user(IdentityStoreId=store_id, UserId=physical_id)
-            except Exception:
-                pass
+        if physical_id and not physical_id.startswith(ADOPTED):
+            current = _user_id_by_name(id_store, store_id)
+            if current is not None and current == physical_id:
+                try:
+                    id_store.delete_user(IdentityStoreId=store_id, UserId=current)
+                except id_store.exceptions.ResourceNotFoundException:
+                    pass
         return {"PhysicalResourceId": physical_id}
 
-    # Check if user already exists
-    existing = id_store.list_users(
-        IdentityStoreId=store_id,
-        Filters=[{"AttributePath": "UserName", "AttributeValue": username}]
-    )
-    if existing.get("Users"):
-        user_id = existing["Users"][0]["UserId"]
+    user_id = _user_id_by_name(id_store, store_id)
+    if user_id is not None:
+        if rt != "Update" or not physical_id:
+            physical_id = ADOPTED + user_id
     else:
         resp = id_store.create_user(
             IdentityStoreId=store_id,
-            UserName=username,
+            UserName=USERNAME,
             DisplayName=display_name,
             Name={"GivenName": "ACT", "FamilyName": "Demo"},
             Emails=[{"Value": email, "Type": "work", "Primary": True}],
         )
         user_id = resp["UserId"]
+        physical_id = user_id
 
     # Assign permission set
     try:
@@ -263,5 +290,5 @@ def handler(event, context):
     except sso_admin.exceptions.ConflictException:
         pass
 
-    return {"PhysicalResourceId": user_id, "Data": {"UserId": user_id}}
+    return {"PhysicalResourceId": physical_id, "Data": {"UserId": user_id}}
 '''

@@ -169,7 +169,7 @@ def _gateway(monkeypatch, edge, *, identified=False):
     monkeypatch.setattr(orch, "get_config", lambda: _Cfg())
     monkeypatch.setattr(orch, "_resolve_gateway_bearer", lambda cfg, tok: "bearer")
     monkeypatch.setattr(orch, "_create_mcp_client", lambda url, bearer_token=None: edge)
-    monkeypatch.setattr(orch, "_fetch_identity_claim_secret", lambda: None)
+    monkeypatch.setattr(orch, "_fetch_identity_claim_signer", lambda: None)
     token = "user-token" if identified else None
     return orch._build_gateway_client(_Cfg(), token, "sess-1")
 

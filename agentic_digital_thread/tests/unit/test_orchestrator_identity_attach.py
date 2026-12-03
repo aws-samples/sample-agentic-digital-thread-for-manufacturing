@@ -30,7 +30,10 @@ orch = pytest.importorskip("agents.orchestrator")
 from agents.auth import identity_claim as ic  # noqa: E402
 
 
-SECRET = "attach-test-key"  # nosec B105 - not a credential: field/env/secret NAME, sentinel, or offline test fixture
+from tests.unit._claim_keys import LocalSigner  # noqa: E402
+
+SIGNER = LocalSigner()
+VERIFIER = SIGNER.verifier()
 SUCCESS = {"status": "success", "content": [{"text": "ok"}]}
 
 
@@ -65,15 +68,15 @@ class FakeClient:
 
 @pytest.fixture(autouse=True)
 def _fresh_secret_cache():
-    orch.reset_identity_claim_secret_cache()
+    orch.reset_identity_claim_signer_cache()
     yield
-    orch.reset_identity_claim_secret_cache()
+    orch.reset_identity_claim_signer_cache()
 
 
 @pytest.fixture()
 def signing_secret(monkeypatch):
-    monkeypatch.setattr(orch, "_fetch_identity_claim_secret", lambda: SECRET)
-    return SECRET
+    monkeypatch.setattr(orch, "_fetch_identity_claim_signer", lambda: SIGNER)
+    return SIGNER
 
 
 # --------------------------------------------------------------------------- #
@@ -87,7 +90,7 @@ def test_interactive_wrapper_attaches_verifiable_claim(signing_secret):
     assert result["status"] == "success"
     sent = client.calls[0]["arguments"]
     assert ic.RESERVED_CLAIM_ARG in sent
-    claims = ic.verify_claim(sent[ic.RESERVED_CLAIM_ARG], SECRET)
+    claims = ic.verify_claim(sent[ic.RESERVED_CLAIM_ARG], VERIFIER)
     assert claims["sub"] == "user-1"
     assert claims["groups"] == ["ops"]
     # other args pass through; the CALLER's dict is not mutated
@@ -102,7 +105,7 @@ def test_interactive_wrapper_attaches_on_every_call(signing_secret):
     asyncio.run(wrapped.call_tool_async("t2", "mes___run_query", None))
     for call in client.calls:
         assert ic.RESERVED_CLAIM_ARG in call["arguments"]
-        ic.verify_claim(call["arguments"][ic.RESERVED_CLAIM_ARG], SECRET)
+        ic.verify_claim(call["arguments"][ic.RESERVED_CLAIM_ARG], VERIFIER)
 
 
 def test_wrapper_composes_with_retry_wrapper_and_retries_carry_claim(
@@ -138,14 +141,14 @@ def test_wrapper_composes_with_retry_wrapper_and_retries_carry_claim(
     assert result["status"] == "success"
     assert len(attempts) == 2
     for sent in attempts:
-        ic.verify_claim(sent[ic.RESERVED_CLAIM_ARG], SECRET)
+        ic.verify_claim(sent[ic.RESERVED_CLAIM_ARG], VERIFIER)
 
 
 # --------------------------------------------------------------------------- #
 # fail-soft: no secret / bad token ⇒ UNWRAPPED client
 # --------------------------------------------------------------------------- #
 def test_no_signing_secret_returns_client_unwrapped(monkeypatch):
-    monkeypatch.setattr(orch, "_fetch_identity_claim_secret", lambda: None)
+    monkeypatch.setattr(orch, "_fetch_identity_claim_signer", lambda: None)
     client = FakeClient()
     original = client.call_tool_async
     assert orch._wrap_gateway_client_with_identity_claim(client, _fake_user_token()) is client
@@ -161,7 +164,40 @@ def test_undecodable_user_token_returns_client_unwrapped(signing_secret):
 
 def test_env_unset_fetch_returns_none(monkeypatch):
     monkeypatch.delenv(orch.IDENTITY_CLAIM_SECRET_ARN_ENV, raising=False)
-    assert orch._fetch_identity_claim_secret() is None
+    assert orch._fetch_identity_claim_signer() is None
+
+
+def test_a_secrets_manager_arn_is_not_a_signing_key(monkeypatch, caplog):
+    """An env left by a deploy before the KMS key: no claim, one warning,
+    never a shared-secret read (audit 04/#4)."""
+    import logging
+    monkeypatch.setenv(orch.IDENTITY_CLAIM_SECRET_ARN_ENV,
+                       "arn:aws:secretsmanager:us-east-1:111122223333:secret:adt/identity-claim-key-AbCdEf")
+    with caplog.at_level(logging.WARNING, logger=orch.logger.name):
+        assert orch._fetch_identity_claim_signer() is None
+        assert orch._fetch_identity_claim_signer() is None
+    assert sum("names no KMS key" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_a_kms_key_arn_gives_a_cached_kms_signer(monkeypatch):
+    arn = "arn:aws:kms:us-east-1:111122223333:key/11111111-2222-3333-4444-555555555555"
+    monkeypatch.setenv(orch.IDENTITY_CLAIM_SECRET_ARN_ENV, arn)
+    signer = orch._fetch_identity_claim_signer()
+    assert isinstance(signer, ic.KmsClaimSigner) and signer.key_id == arn
+    assert orch._fetch_identity_claim_signer() is signer
+
+
+def test_kms_refusal_sends_the_call_without_a_claim(monkeypatch):
+    class _Refusing:
+        def sign(self, message):
+            raise ic.ClaimKeyError("AccessDeniedException")
+
+    monkeypatch.setattr(orch, "_fetch_identity_claim_signer", lambda: _Refusing())
+    client = FakeClient()
+    wrapped = orch._wrap_gateway_client_with_identity_claim(client, _fake_user_token())
+    result = asyncio.run(wrapped.call_tool_async("t1", "erp___run_query", {"q": 1}))
+    assert result["status"] == "success"
+    assert client.calls[0]["arguments"] == {"q": 1}
 
 
 # --------------------------------------------------------------------------- #
@@ -256,7 +292,7 @@ def test_delegated_turn_mints_a_fresh_claim_per_call_with_the_service_bearer(gat
     assert bearer == "service-bearer"
     assert gateway_seams["bearer_token_arg"] == [None]  # the SERVICE token path
     for call in fake.calls:
-        claims = ic.verify_claim(call["arguments"][ic.RESERVED_CLAIM_ARG], SECRET)
+        claims = ic.verify_claim(call["arguments"][ic.RESERVED_CLAIM_ARG], VERIFIER)
         assert claims["sub"] == "delegated-sub"
         assert claims["groups"] == []
     assert gateway_seams["rebuild"] == [None]  # a rebuild can never drop the claim
@@ -285,12 +321,12 @@ def test_user_token_wins_over_a_delegated_subject(gateway_seams):
                                         delegated_subject="delegated-sub")
     asyncio.run(client.call_tool_async("t1", "erp___run_query", {}))
     fake, _ = gateway_seams["clients"][0]
-    claims = ic.verify_claim(fake.calls[0]["arguments"][ic.RESERVED_CLAIM_ARG], SECRET)
+    claims = ic.verify_claim(fake.calls[0]["arguments"][ic.RESERVED_CLAIM_ARG], VERIFIER)
     assert claims["sub"] == "user-1"
 
 
 def test_delegated_wrapper_fails_soft_without_a_secret(monkeypatch):
-    monkeypatch.setattr(orch, "_fetch_identity_claim_secret", lambda: None)
+    monkeypatch.setattr(orch, "_fetch_identity_claim_signer", lambda: None)
     client = FakeClient()
     original = client.call_tool_async
     assert orch._wrap_gateway_client_with_delegated_claim(client, "sub") is client

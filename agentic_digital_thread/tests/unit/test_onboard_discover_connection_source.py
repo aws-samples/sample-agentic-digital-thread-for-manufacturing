@@ -96,8 +96,12 @@ def _run_pg_discover(body_conn_str, resolved):
     """Run discover for the PG branch; capture the DSN handed to pgdriver.connect."""
     captured = {}
 
-    def _fake_connect(dsn, *a, **k):
-        captured["dsn"] = dsn
+    def _fake_connect(*a, **k):
+        # Keyword arguments, never the raw DSN (audit 1202, 03/F4): the
+        # captured value is the DSN those keywords came from.
+        k.pop("hostaddr", None)
+        captured["dsn"] = next((d for d in (body_conn_str, resolved.get("connection_string"))
+                                if d and cr.pg_connect_kwargs(d) == k), repr(k))
         raise _StopConnect()
 
     saved = []

@@ -8,14 +8,16 @@ Pins:
     ``verify_claim`` round-trips ``{sub, groups: []}``;
   * a caller-supplied (forged) ``_adt_identity`` is OVERWRITTEN; with no
     subject it is STRIPPED — the interceptor is the SOLE writer;
-  * an unreadable signing key ⇒ stripped (anonymous), never a raise;
+  * a KMS refusal ⇒ stripped (anonymous), never a raise;
+  * the claim is signed with kms:Sign on the key's alias (audit 04/#4): the
+    function holds no key material;
   * the output envelope carries ONLY the rewritten body (headers — incl. the
     inbound bearer — are never echoed);
   * logs never contain the bearer, the claim, or the subject.
 
 The handler imports ``identity_claim`` as a sibling module (it is staged next
 to a COPY of agents/auth/identity_claim.py); here the real module is aliased.
-Offline: Secrets Manager is stubbed.
+Offline: KMS is stubbed.
 """
 from __future__ import annotations
 
@@ -30,11 +32,13 @@ from pathlib import Path
 import pytest
 
 from agents.auth import identity_claim as ic
+from tests.unit._claim_keys import FakeBoto3, FakeKms, LocalSigner
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _HANDLER_PATH = _REPO_ROOT / "lambda-quick-interceptor" / "index.py"
 _FIXTURE = Path(__file__).resolve().parent / "fixtures" / "quick_interceptor_event.json"
-SECRET = "interceptor-test-key"  # nosec B105 - test fixture
+SIGNER = LocalSigner()
+VERIFIER = SIGNER.verifier()
 SUB = "delegated-user-42"
 
 
@@ -68,8 +72,13 @@ qi = _load_handler()
 
 @pytest.fixture(autouse=True)
 def _key(monkeypatch):
-    monkeypatch.setattr(qi, "_secret_cache", None)
-    monkeypatch.setattr(qi, "_fetch_secret", lambda: SECRET)
+    monkeypatch.setattr(qi, "_signer_cache", None)
+    monkeypatch.setattr(qi, "_signer", lambda: SIGNER)
+
+
+class _RefusingSigner:
+    def sign(self, message):
+        raise ic.ClaimKeyError("AccessDeniedException")
 
 
 def _event():
@@ -97,8 +106,8 @@ def test_the_handler_uses_the_one_claim_implementation():
 def test_tools_call_with_a_subject_mints_a_verifiable_claim():
     out = qi.handler(_event(), None)
     args = _args(out)
-    assert ic.verify_claim(args[ic.RESERVED_CLAIM_ARG], SECRET)["sub"] == SUB
-    assert ic.verify_claim(args[ic.RESERVED_CLAIM_ARG], SECRET)["groups"] == []
+    assert ic.verify_claim(args[ic.RESERVED_CLAIM_ARG], VERIFIER)["sub"] == SUB
+    assert ic.verify_claim(args[ic.RESERVED_CLAIM_ARG], VERIFIER)["groups"] == []
     assert args["question"] == "what changed?"
 
 
@@ -112,11 +121,11 @@ def test_output_envelope_carries_only_the_body():
 
 def test_a_forged_caller_claim_is_overwritten():
     event = _event()
-    forged = ic.mint_claim("attacker", ["admins"], "attacker-key")
+    forged = ic.mint_claim("attacker", ["admins"], LocalSigner())
     event["mcp"]["gatewayRequest"]["body"]["params"]["arguments"][ic.RESERVED_CLAIM_ARG] = forged
     claim = _args(qi.handler(event, None))[ic.RESERVED_CLAIM_ARG]
     assert claim != forged
-    assert ic.verify_claim(claim, SECRET)["sub"] == SUB
+    assert ic.verify_claim(claim, VERIFIER)["sub"] == SUB
 
 
 @pytest.mark.parametrize("headers", [
@@ -132,8 +141,8 @@ def test_no_subject_strips_the_argument_and_keeps_the_rest(headers):
     assert _args(qi.handler(event, None)) == {"question": "what changed?"}
 
 
-def test_unreadable_key_strips_and_never_raises(monkeypatch):
-    monkeypatch.setattr(qi, "_fetch_secret", lambda: None)
+def test_a_kms_refusal_strips_and_never_raises(monkeypatch):
+    monkeypatch.setattr(qi, "_signer", lambda: _RefusingSigner())
     event = _event()
     event["mcp"]["gatewayRequest"]["body"]["params"]["arguments"][ic.RESERVED_CLAIM_ARG] = "forged"
     assert _args(qi.handler(event, None)) == {"question": "what changed?"}
@@ -154,7 +163,7 @@ def test_batch_bodies_rewrite_every_tools_call():
     event["mcp"]["gatewayRequest"]["body"] = [
         copy.deepcopy(call), {"jsonrpc": "2.0", "id": 9, "method": "tools/list"}]
     body = qi.handler(event, None)["mcp"]["transformedGatewayRequest"]["body"]
-    assert ic.verify_claim(body[0]["params"]["arguments"][ic.RESERVED_CLAIM_ARG], SECRET)
+    assert ic.verify_claim(body[0]["params"]["arguments"][ic.RESERVED_CLAIM_ARG], VERIFIER)
     assert body[1] == {"jsonrpc": "2.0", "id": 9, "method": "tools/list"}
 
 
@@ -172,9 +181,9 @@ def test_a_validated_claims_block_takes_precedence():
     assert qi.extract_delegated_subject(event).sub == "from-claims-block"
 
 
-def test_the_key_is_not_read_for_non_tools_call_messages(monkeypatch):
+def test_the_key_is_not_used_for_non_tools_call_messages(monkeypatch):
     reads = []
-    monkeypatch.setattr(qi, "_fetch_secret", lambda: reads.append(1) or SECRET)
+    monkeypatch.setattr(qi, "_signer", lambda: reads.append(1) or SIGNER)
     event = _event()
     event["mcp"]["gatewayRequest"]["body"] = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
     qi.handler(event, None)
@@ -188,25 +197,29 @@ def test_logs_are_value_free(caplog):
         out = qi.handler(event, None)
     claim = _args(out)[ic.RESERVED_CLAIM_ARG]
     text = caplog.text
-    for value in (bearer, bearer.split(".")[1], claim, SUB, SECRET):
+    for value in (bearer, bearer.split(".")[1], claim, SUB):
         assert value not in text
     assert '"identity": "minted"' in text
     assert '"actor_client_present": true' in text
 
 
-def test_key_read_by_name_and_failure_logged_without_values(monkeypatch, caplog):
-    monkeypatch.undo()  # use the real _fetch_secret
-    monkeypatch.setattr(qi, "_secret_cache", None)
-    names = []
+def test_the_real_signer_is_kms_sign_on_the_alias(monkeypatch):
+    monkeypatch.undo()  # use the real _signer
+    monkeypatch.setattr(qi, "_signer_cache", None)
+    kms = FakeKms(SIGNER)
+    monkeypatch.setitem(sys.modules, "boto3", FakeBoto3(kms))
+    claim = _args(qi.handler(_event(), None))[ic.RESERVED_CLAIM_ARG]
+    assert ic.verify_claim(claim, VERIFIER)["sub"] == SUB
+    assert kms.calls == [("sign", ic.IDENTITY_CLAIM_KEY_ALIAS)]
 
-    class _Sm:
-        def get_secret_value(self, SecretId):
-            names.append(SecretId)
-            raise RuntimeError(f"denied {SECRET}")
 
-    import boto3
-    monkeypatch.setattr(boto3, "client", lambda service, **_k: _Sm())
+def test_kms_failure_is_logged_without_values(monkeypatch, caplog):
+    monkeypatch.undo()
+    monkeypatch.setattr(qi, "_signer_cache", None)
+    monkeypatch.setitem(sys.modules, "boto3",
+                        FakeBoto3(FakeKms(SIGNER, fail=RuntimeError(f"denied {SUB}"))))
     with caplog.at_level(logging.DEBUG):
-        assert qi._fetch_secret() is None
-    assert names == [ic.IDENTITY_CLAIM_SECRET_NAME]
-    assert SECRET not in caplog.text
+        args = _args(qi.handler(_event(), None))
+    assert ic.RESERVED_CLAIM_ARG not in args
+    assert SUB not in caplog.text
+    assert "quick_interceptor_key_unusable" in caplog.text

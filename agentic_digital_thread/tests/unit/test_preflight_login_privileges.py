@@ -70,8 +70,9 @@ def fake_pg(monkeypatch):
     def _install(privileges):
         log: list = []
 
-        def connect(conn_str, **kw):
-            log.append(("connect", conn_str))
+        def connect(*a, **kw):
+            # Keyword arguments since audit 1202, 03/F4 (never a raw DSN).
+            log.append(("connect", a[0] if a else kw.get("host")))
             return types.SimpleNamespace(
                 cursor=lambda: _Cursor(log, privileges), close=lambda: None, autocommit=False)
         monkeypatch.setattr(pgdriver, "connect", connect)

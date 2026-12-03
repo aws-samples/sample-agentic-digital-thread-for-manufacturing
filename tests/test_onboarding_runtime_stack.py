@@ -228,15 +228,18 @@ def test_runtime_role_grants_the_sitewise_reads_its_exported_tools_make(onboardi
 
 def test_runtime_role_reads_the_connection_secrets_its_tools_resolve(onboarding_template):
     """discover and test_connection read the secret a System node points at:
-    a registration's adt/conn/<id>, a system's adt/systems/<id>, or a demo
-    database's owner secret."""
+    a registration's adt/conn/<id> or a system's adt/systems/<id>. A demo
+    database's owner secret is granted by exact ARN from ADTComputeStack
+    (tests/test_runtime_role_secret_grant.py), never by name wildcard here."""
     lid = _runtime_role_lid(onboarding_template)
     reads = [r for s in _policy_statements(onboarding_template, lid)
              if "secretsmanager:GetSecretValue" in _as_list(s.get("Action"))
              for r in _as_list(s.get("Resource"))]
     blob = json.dumps(reads)
-    for prefix in ("adt/conn/*", "adt/systems/*", "AdtDbSecret*", "DatabaseSecret*"):
+    for prefix in ("adt/conn/*", "adt/systems/*"):
         assert f":secret:{prefix}" in blob, (prefix, blob)
+    for prefix in ("AdtDbSecret*", "DatabaseSecret*"):
+        assert f":secret:{prefix}" not in blob, (prefix, blob)
     assert "adt/agent-config/" not in blob, (
         "runtime role must NOT read agent-config/* (provisioning runs in the app)")
 
@@ -323,15 +326,49 @@ def test_gateway_is_custom_jwt_not_iam(onboarding_template):
     assert props.get("AuthorizerType") == "CUSTOM_JWT", props.get("AuthorizerType")
 
 
-def test_gateway_jwt_discovery_and_both_clients(onboarding_template):
+def test_gateway_jwt_discovery_and_person_sign_in_client_only(onboarding_template):
     props = _gateway(onboarding_template)["Properties"]
     jwt = props["AuthorizerConfiguration"]["CustomJWTAuthorizer"]
     # DiscoveryUrl is a cross-stack ref to the adt-app pool's discovery URL.
     blob = json.dumps(jwt.get("DiscoveryUrl"))
     assert ".well-known/openid-configuration" in blob, jwt.get("DiscoveryUrl")
     allowed = jwt.get("AllowedClients", [])
-    # Both the login client and the service client must be present (two refs).
-    assert len(allowed) == 2, f"expected both adt-app client ids in AllowedClients: {allowed}"
+    # Edge auth off: only the login client. The service client is not listed
+    # (audit 04/#2): no caller presents a service token to this gateway.
+    assert len(allowed) == 1, f"expected only the adt-app login client: {allowed}"
+    assert "AdtAppServiceClient" not in json.dumps(allowed), allowed
+
+
+def test_gateway_requires_the_integrator_or_admin_group(onboarding_template):
+    """Audit 04/#2: the gateway itself refuses a pool user outside the
+    integrator and Admin groups, the same rule as require_onboard_access."""
+    jwt = _gateway(onboarding_template)["Properties"]["AuthorizerConfiguration"][
+        "CustomJWTAuthorizer"]
+    (claim,) = jwt["CustomClaims"]
+    assert claim["InboundTokenClaimName"] == "cognito:groups"
+    assert claim["InboundTokenClaimValueType"] == "STRING_ARRAY"
+    match = claim["AuthorizingClaimMatchValue"]
+    assert match["ClaimMatchOperator"] == "CONTAINS_ANY"
+    assert sorted(match["ClaimMatchValue"]["MatchValueStringList"]) == ["Admin", "integrator"]
+    # No scope rule: interactive USER_PASSWORD_AUTH tokens carry no
+    # resource-server scope, so allowed_scopes would refuse every user.
+    assert "AllowedScopes" not in jwt
+
+
+def test_gateway_groups_are_the_apps_onboarding_groups():
+    """The gateway's groups are the ones the app's is_integrator admits."""
+    import ast
+
+    from stacks.onboarding_stack import ONBOARDING_GATEWAY_GROUPS
+
+    source = (REPO_ROOT / "agentic_digital_thread" / "agents" / "auth"
+              / "cognito.py").read_text(encoding="utf-8")
+    (fn,) = [n for n in ast.walk(ast.parse(source))
+             if isinstance(n, ast.FunctionDef) and n.name == "is_integrator"]
+    literals = {c.value for c in ast.walk(fn)
+                if isinstance(c, ast.Constant) and isinstance(c.value, str)
+                and c.value in ("integrator", "Admin", "analyst")}
+    assert literals == set(ONBOARDING_GATEWAY_GROUPS)
 
 
 def test_gateway_search_type_not_semantic(onboarding_template):

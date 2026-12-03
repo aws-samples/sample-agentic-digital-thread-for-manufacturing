@@ -107,13 +107,20 @@ def _install_fake_pgdriver_connect(captured: dict):
 
     saved = pgdriver.connect
 
-    def _connect(conn_str, *a, **k):
-        captured["conn_str"] = conn_str
+    def _connect(*a, **k):
+        # Keyword arguments, never the raw DSN (audit 1202, 03/F4).
+        k.pop("hostaddr", None)
+        captured["conn_str"] = k
         return _FakeConn()
 
     pgdriver.connect = _connect
+    # discover pins the validated address (audit 1202, 03/F4); no DNS offline.
+    import agents.connection_security as cs
+    real_validate = cs.validate_connection_target
+    cs.validate_connection_target = lambda *a, **k: ""
 
     def _restore():
+        cs.validate_connection_target = real_validate
         pgdriver.connect = saved
 
     return _restore
@@ -144,8 +151,8 @@ def test_postgres_discover_connects_with_resolver_dsn_not_catalog_snapshot():
         # Connection was acquired via resolve_connection (called with the id)...
         assert calls == ["erp"], calls
         # ...and the DSN actually handed to pgdriver came from the resolver.
-        assert captured.get("conn_str") == _RESOLVER_DSN, captured
-        assert captured.get("conn_str") != _CATALOG_SNAPSHOT_DSN, captured
+        assert captured.get("conn_str") == cr.pg_connect_kwargs(_RESOLVER_DSN), captured
+        assert captured.get("conn_str") != cr.pg_connect_kwargs(_CATALOG_SNAPSHOT_DSN), captured
         # And discover completed (no error path).
         assert res.get("system_id") == "erp", res
         assert res.get("connection_type") == "PostgreSQL", res
@@ -175,7 +182,7 @@ def test_postgres_discover_works_when_catalog_has_no_connection_snapshot():
     cr.resolve_connection = _resolve
     try:
         res = oa.discover("erp")
-        assert captured.get("conn_str") == _RESOLVER_DSN, captured
+        assert captured.get("conn_str") == cr.pg_connect_kwargs(_RESOLVER_DSN), captured
         assert "error" not in res, res
     finally:
         oa.catalog.get, cr.resolve_connection = orig_get, orig_resolve

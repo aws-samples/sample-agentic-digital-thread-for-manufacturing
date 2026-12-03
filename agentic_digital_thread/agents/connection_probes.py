@@ -234,7 +234,10 @@ def _probe_postgres(resolved: dict) -> str:
     # address between validation and connect because we connect to the IP we
     # validated). pgdriver merges these kwargs over the DSN.
     pin = {"hostaddr": pinned_ip} if pinned_ip else {}
-    conn = pgdriver.connect(conn_str, **pin) if conn_str \
+    # A DSN goes in as keyword arguments (``pg_connect_kwargs``), so a
+    # query-string port or file key cannot override the pin (audit 1202, 03/F4).
+    from .connection_resolver import pg_connect_kwargs
+    conn = pgdriver.connect(**pg_connect_kwargs(conn_str), **pin) if conn_str \
         else pgdriver.connect(**params, **pin)
     try:
         cur = conn.cursor()

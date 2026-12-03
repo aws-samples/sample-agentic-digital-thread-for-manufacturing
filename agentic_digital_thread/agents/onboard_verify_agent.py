@@ -602,16 +602,15 @@ def _gateway_bearer(config, user_access_token: "str | None") -> str:
     return _resolve_gateway_bearer(config, user_access_token)
 
 
-def _claim_secret() -> "str | None":
-    """The identity-claim signing key, read by name (as the app's delegated-
-    identity verifier reads it); None when unreadable, and None WITHOUT a
-    read when this app is not granted the key (every deploy but the Quick
+def _claim_signer():
+    """The ``kms:Sign`` signer for the identity-claim KMS key (by alias, as
+    the app's delegated-identity verifier names it), or None WITHOUT a KMS
+    call when this app is not granted the key (every deploy but the Quick
     delegated-token mode; ``delegated_identity.signing_key_granted``). With
     no key, an identity denial from a group-restricted system is reported
-    ``not_run`` (finding 2); on the workshop path no key is deployed, so the
-    chat turn attaches no claim either."""
-    from .auth.delegated_identity import _fetch_identity_claim_secret
-    return _fetch_identity_claim_secret()
+    ``not_run`` (finding 2)."""
+    from .auth.delegated_identity import claim_signer
+    return claim_signer()
 
 
 def _identity_claim_args(user_access_token: "str | None") -> "tuple[dict, bool]":
@@ -625,12 +624,15 @@ def _identity_claim_args(user_access_token: "str | None") -> "tuple[dict, bool]"
         return {}, False
     from .auth import identity_claim
     identity = identity_claim.identity_from_access_token(user_access_token)
-    secret = _claim_secret() if identity else None
-    if not secret:
+    signer = _claim_signer() if identity else None
+    if signer is None:
         return {}, False
     sub, groups = identity
-    return ({identity_claim.RESERVED_CLAIM_ARG:
-             identity_claim.mint_claim(sub, groups, secret)}, True)
+    try:
+        claim = identity_claim.mint_claim(sub, groups, signer)
+    except identity_claim.ClaimKeyError:  # KMS refused: test as unsigned
+        return {}, False
+    return {identity_claim.RESERVED_CLAIM_ARG: claim}, True
 
 
 #: A session id this test owns (never a user's chat session): the provenance

@@ -33,7 +33,7 @@ SiteWise.
 1. Mint a short-lived bearer token (valid ~1h; Amazon Cognito M2M `client_credentials`,
    scope `adt/query`):
    ```bash
-   AWS_PROFILE=<your-profile> ./scripts/mint-query-token.sh          # prints: Authorization: Bearer <jwt>
+   AWS_PROFILE=<your-profile> ./scripts/mint-query-token.sh --header # prints: Authorization: Bearer <jwt>
    ./scripts/mint-query-token.sh --json                              # raw token JSON (has expires_in)
    ```
    The script also prints the **Gateway MCP URL** on stderr:

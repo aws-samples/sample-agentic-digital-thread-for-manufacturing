@@ -42,6 +42,10 @@ if str(_ADT_ROOT) not in sys.path:
     sys.path.insert(0, str(_ADT_ROOT))
 
 import agents.onboard as onboard  # noqa: E402
+from tests.unit._claim_keys import FakeBoto3, FakeKms, LocalSigner  # noqa: E402
+
+#: Stands in for the KMS identity-claim key (audit 04/#4).
+_SIGNER = LocalSigner()
 from agents import connection_types as ct  # noqa: E402
 
 SID = "system-a"
@@ -226,7 +230,7 @@ def env(monkeypatch):
         assert params == {"sid": state["entry"]["id"]}
         return list(state["tables"])
     monkeypatch.setattr(mod, "neptune_query", _graph)
-    monkeypatch.setattr(mod, "_claim_secret", lambda: None)
+    monkeypatch.setattr(mod, "_claim_signer", lambda: None)
     monkeypatch.setattr(mod, "_JOBS", JobStore("verify-agent-test", table=None))
     # A fresh in-memory provenance store so a Mode A capture is isolated.
     from agents import provenance_store
@@ -397,7 +401,7 @@ def test_an_identity_policy_denial_fails_at_the_tool_step(env, monkeypatch):
     mod = _mod()
     # A signed claim WAS attached (the app could reach the system as chat does),
     # so a group denial of the signed user is a real failure (finding 2).
-    monkeypatch.setattr(mod, "_claim_secret", lambda: "claim-signing-key")
+    monkeypatch.setattr(mod, "_claim_signer", lambda: _SIGNER)
     payload = base64.urlsafe_b64encode(json.dumps(
         {"sub": "u", "cognito:groups": ["g"]}).encode()).decode().rstrip("=")
     token = f"h.{payload}.s"
@@ -847,14 +851,14 @@ def test_the_call_carries_the_users_identity_claim_when_the_key_is_readable(env,
     import base64
     from agents.auth import identity_claim
     mod = _mod()
-    monkeypatch.setattr(mod, "_claim_secret", lambda: "claim-signing-key")
+    monkeypatch.setattr(mod, "_claim_signer", lambda: _SIGNER)
     payload = base64.urlsafe_b64encode(json.dumps(
         {"sub": "user-1", "cognito:groups": ["integrator"]}).encode()).decode().rstrip("=")
     token = f"h.{payload}.s"
     result, _, gateway, _ = _run(token=token)
     assert result["outcome"] == "passed", result
     claim = gateway.calls[0][1][identity_claim.RESERVED_CLAIM_ARG]
-    claims = identity_claim.verify_claim(claim, "claim-signing-key")
+    claims = identity_claim.verify_claim(claim, _SIGNER.verifier())
     assert claims["sub"] == "user-1" and claims["groups"] == ["integrator"]
     assert gateway.bearers == [token, token]
 
@@ -867,8 +871,8 @@ def test_without_a_user_token_the_service_token_signs_in(env, monkeypatch):
     assert set(gateway.bearers) == {"service-token"}
 
 
-#: The real key reader (the ``env`` fixture stubs ``_claim_secret``).
-_REAL_CLAIM_SECRET = _mod()._claim_secret
+#: The real signer lookup (the ``env`` fixture stubs ``_claim_signer``).
+_REAL_CLAIM_SIGNER = _mod()._claim_signer
 #: Set on the app task by the compute stack only when its role may read the
 #: identity-claim key. Spelled literally so this test fails on code with no gate.
 _KEY_READABLE_ENV = "IDENTITY_CLAIM_KEY_READABLE"
@@ -881,23 +885,12 @@ def _user_token(sub="user-1", groups=("integrator",)):
     return f"h.{payload}.s"
 
 
-def _secrets_manager(monkeypatch, answer):
-    """Patch boto3.client; returns the list of SecretIds read."""
-    import boto3
-    from agents.auth import delegated_identity
-    # Start uncached; teardown restores the cache so a key never leaks out.
-    monkeypatch.setattr(delegated_identity, "_identity_claim_secret", None)
-    reads = []
-
-    class _Sm:
-        def get_secret_value(self, SecretId):
-            reads.append(SecretId)
-            if isinstance(answer, Exception):
-                raise answer
-            return {"SecretString": answer}
-
-    monkeypatch.setattr(boto3, "client", lambda service, **_k: _Sm())
-    return reads
+def _kms(monkeypatch, *, fail=None) -> FakeKms:
+    """Patch boto3 with a FakeKms for _SIGNER's key; returns it (its
+    ``calls`` record every KMS call)."""
+    kms = FakeKms(_SIGNER, fail=fail)
+    monkeypatch.setitem(sys.modules, "boto3", FakeBoto3(kms))
+    return kms
 
 
 def test_no_key_read_when_the_app_is_not_granted_the_key(env, monkeypatch):
@@ -908,27 +901,38 @@ def test_no_key_read_when_the_app_is_not_granted_the_key(env, monkeypatch):
     claim, as a chat turn on that deploy does, and still passes."""
     from agents.auth import identity_claim
     mod = _mod()
-    monkeypatch.setattr(mod, "_claim_secret", _REAL_CLAIM_SECRET)
+    monkeypatch.setattr(mod, "_claim_signer", _REAL_CLAIM_SIGNER)
     monkeypatch.delenv(_KEY_READABLE_ENV, raising=False)
-    reads = _secrets_manager(monkeypatch, RuntimeError("AccessDeniedException"))
+    kms = _kms(monkeypatch, fail=RuntimeError("AccessDeniedException"))
     result, _, gateway, _ = _run(token=_user_token())
     assert result["outcome"] == "passed", result
-    assert reads == []
+    assert kms.calls == []
     assert identity_claim.RESERVED_CLAIM_ARG not in gateway.calls[0][1]
 
 
-def test_the_granted_app_reads_the_key_and_signs_the_claim(env, monkeypatch):
+def test_the_granted_app_signs_the_claim_with_kms(env, monkeypatch):
     from agents.auth import identity_claim
     mod = _mod()
-    monkeypatch.setattr(mod, "_claim_secret", _REAL_CLAIM_SECRET)
+    monkeypatch.setattr(mod, "_claim_signer", _REAL_CLAIM_SIGNER)
     monkeypatch.setenv(_KEY_READABLE_ENV, "1")
-    reads = _secrets_manager(monkeypatch, "claim-signing-key")
+    kms = _kms(monkeypatch)
     result, _, gateway, _ = _run(token=_user_token())
     assert result["outcome"] == "passed", result
-    assert reads == [identity_claim.IDENTITY_CLAIM_SECRET_NAME]
+    assert kms.calls == [("sign", identity_claim.IDENTITY_CLAIM_KEY_ALIAS)]
     claims = identity_claim.verify_claim(
-        gateway.calls[0][1][identity_claim.RESERVED_CLAIM_ARG], "claim-signing-key")
+        gateway.calls[0][1][identity_claim.RESERVED_CLAIM_ARG], _SIGNER.verifier())
     assert claims["sub"] == "user-1"
+
+
+def test_a_kms_refusal_tests_the_system_unsigned(env, monkeypatch):
+    from agents.auth import identity_claim
+    mod = _mod()
+    monkeypatch.setattr(mod, "_claim_signer", _REAL_CLAIM_SIGNER)
+    monkeypatch.setenv(_KEY_READABLE_ENV, "1")
+    _kms(monkeypatch, fail=RuntimeError("AccessDeniedException"))
+    result, _, gateway, _ = _run(token=_user_token())
+    assert result["outcome"] == "passed", result
+    assert identity_claim.RESERVED_CLAIM_ARG not in gateway.calls[0][1]
 
 
 # ── the real gateway session (strands MCPClient) ─────────────────────────────
@@ -1139,7 +1143,7 @@ def test_mode_b_sql_still_passes_on_its_own_result_without_a_capture(env):
 def test_an_identity_deny_without_a_signable_claim_is_not_run(env, monkeypatch):
     mod = _mod()
     from agents.runtime_asgi import identity_deny_texts
-    monkeypatch.setattr(mod, "_claim_secret", lambda: None)  # key unreadable here
+    monkeypatch.setattr(mod, "_claim_signer", lambda: None)  # key unreadable here
     result, _, _, _ = _run(gateway=FakeGateway(replies=[_err(identity_deny_texts(SID)[0])],
                                                capture=False),
                            token="user-token")
@@ -1152,7 +1156,7 @@ def test_an_identity_deny_with_a_signed_claim_still_fails(env, monkeypatch):
     import base64
     mod = _mod()
     from agents.runtime_asgi import identity_deny_texts
-    monkeypatch.setattr(mod, "_claim_secret", lambda: "claim-signing-key")
+    monkeypatch.setattr(mod, "_claim_signer", lambda: _SIGNER)
     payload = base64.urlsafe_b64encode(json.dumps(
         {"sub": "u", "cognito:groups": ["g"]}).encode()).decode().rstrip("=")
     token = f"h.{payload}.s"

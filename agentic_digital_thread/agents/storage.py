@@ -477,7 +477,9 @@ class PromptTemplateStorage:
         item = self._db.get_item({"template_id": template_id})
         if item is None:
             return False
-        item.update(updates)
+        # The key is never taken from the update: a body carrying
+        # template_id must not write over a different row.
+        item.update({k: v for k, v in updates.items() if k != "template_id"})
         return self._db.put_item(item)
 
 

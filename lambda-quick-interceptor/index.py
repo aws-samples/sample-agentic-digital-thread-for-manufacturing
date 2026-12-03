@@ -12,9 +12,10 @@ runs; the interceptor re-packages, it never re-authenticates:
 * for ``tools/call`` it derives the token's subject and sets the ADR-0049
   reserved argument ``_adt_identity`` to a FRESH app-signed claim
   ``(sub, groups=[])`` — OVERWRITING any caller-supplied value. With no
-  subject (or no readable signing key) the argument is STRIPPED, so the call
-  continues anonymously. This function is the SOLE writer of the argument on
-  this gateway.
+  subject (or when KMS refuses the signature) the argument is STRIPPED, so the
+  call continues anonymously. This function is the SOLE writer of the argument
+  on this gateway. It signs with ``kms:Sign`` on the identity-claim KMS key
+  (by alias); it never holds key material.
 
 The claim is minted by ``identity_claim`` — a staged COPY of the ONE claim
 implementation (``agents/auth/identity_claim.py``), never re-implemented here.
@@ -102,30 +103,30 @@ def extract_delegated_subject(event: Any) -> Optional[DelegatedSubject]:
     return _subject_from_claims(_bearer_payload(request.get("headers")))
 
 
-_secret_cache: Optional[str] = None
+_signer_cache: Optional["identity_claim.KmsClaimSigner"] = None
 
 
-def _fetch_secret() -> Optional[str]:
-    """The signing key read BY NAME (cached on success), or None. Value-free logs."""
-    global _secret_cache
-    if _secret_cache:
-        return _secret_cache
+def _signer() -> "identity_claim.KmsClaimSigner":
+    """The kms:Sign signer for the identity-claim key, named by its alias
+    (stacks/_quick_gateway_auth.py grants this function kms:Sign on it)."""
+    global _signer_cache
+    if _signer_cache is None:
+        _signer_cache = identity_claim.KmsClaimSigner(identity_claim.IDENTITY_CLAIM_KEY_ALIAS)
+    return _signer_cache
+
+
+def _mint(sub: str, signer: Any) -> Optional[str]:
+    """A fresh claim, or None when KMS refuses (value-free log)."""
     try:
-        import boto3
-
-        resp = boto3.client("secretsmanager").get_secret_value(
-            SecretId=identity_claim.IDENTITY_CLAIM_SECRET_NAME)
-        secret = resp.get("SecretString") or ""
-    except Exception as exc:  # noqa: BLE001 - fail to anonymous, never a guessed identity
-        logger.warning(json.dumps({"event": "quick_interceptor_key_unreadable",
-                                   "error_type": type(exc).__name__}))
+        return identity_claim.mint_claim(sub, [], signer)
+    except identity_claim.ClaimKeyError as exc:  # fail to anonymous, never a guessed identity
+        logger.warning(json.dumps({"event": "quick_interceptor_key_unusable",
+                                   "error_type": str(exc)}))
         return None
-    _secret_cache = secret or None
-    return _secret_cache
 
 
 def _rewrite_one(message: Any, subject: Optional[DelegatedSubject],
-                 secret: Optional[str]) -> Optional[str]:
+                 signer: Any) -> Optional[str]:
     """Rewrite ONE JSON-RPC message in place. Returns the outcome, or None
     when the message is not a ``tools/call`` (untouched)."""
     if not isinstance(message, dict) or message.get("method") != "tools/call":
@@ -138,19 +139,20 @@ def _rewrite_one(message: Any, subject: Optional[DelegatedSubject],
         arguments = {}
         params["arguments"] = arguments
     had = arguments.pop(identity_claim.RESERVED_CLAIM_ARG, None) is not None
-    if subject is not None and secret:
-        arguments[identity_claim.RESERVED_CLAIM_ARG] = identity_claim.mint_claim(
-            subject.sub, [], secret)
-        return "minted"
+    if subject is not None and signer is not None:
+        claim = _mint(subject.sub, signer)
+        if claim is not None:
+            arguments[identity_claim.RESERVED_CLAIM_ARG] = claim
+            return "minted"
     return "stripped" if had else "absent"
 
 
 def rewrite_tool_call(body: Any, subject: Optional[DelegatedSubject],
-                      secret: Optional[str]) -> tuple[Any, list[str]]:
+                      signer: Any) -> tuple[Any, list[str]]:
     """Apply ``_rewrite_one`` to the body (a single message or a defensive
     top-level batch list). Returns ``(body, outcomes)``."""
     messages = body if isinstance(body, list) else [body]
-    outcomes = [o for o in (_rewrite_one(m, subject, secret) for m in messages) if o]
+    outcomes = [o for o in (_rewrite_one(m, subject, signer) for m in messages) if o]
     return body, outcomes
 
 
@@ -161,8 +163,8 @@ def handler(event, context):  # noqa: ARG001 - Lambda signature
     body = request.get("body") if isinstance(request, dict) else None
     subject = extract_delegated_subject(event)
     needs_mint = subject is not None and _is_tool_call(body)
-    secret = _fetch_secret() if needs_mint else None
-    body, outcomes = rewrite_tool_call(body, subject, secret)
+    signer = _signer() if needs_mint else None
+    body, outcomes = rewrite_tool_call(body, subject, signer)
     for outcome in outcomes:
         logger.info(json.dumps({
             "event": "quick_interceptor", "identity": outcome, "method": "tools/call",

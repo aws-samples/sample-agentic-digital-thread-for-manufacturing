@@ -47,6 +47,7 @@ function PinnedCardItem({ card, refreshError }: { card: PinnedCard; refreshError
         <span className="pinned-card-time">
           {card.last_executed ? relativeTime(card.last_executed) : ''}
         </span>
+        {card.can_refresh === false ? null : (
         <button
           className={'pinned-card-refresh' + (refreshing ? ' loading' : '')}
           onClick={(event) => {
@@ -70,6 +71,7 @@ function PinnedCardItem({ card, refreshError }: { card: PinnedCard; refreshError
             <path d="M20.49 15a9 9 0 11-2.12-9.36L23 10" />
           </svg>
         </button>
+        )}
       </div>
       <div className="pinned-card-body">
         {refreshError ? (

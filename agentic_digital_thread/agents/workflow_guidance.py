@@ -401,7 +401,7 @@ QUICK_CONNECTION_STEPS = (
     "1. Mint a short-lived bearer token (valid ~1h; Amazon Cognito M2M `client_credentials`,\n"
     "   scope `adt/query`):\n"
     "   ```bash\n"
-    "   AWS_PROFILE=<your-profile> ./scripts/mint-query-token.sh          # prints: Authorization: Bearer <jwt>\n"
+    "   AWS_PROFILE=<your-profile> ./scripts/mint-query-token.sh --header # prints: Authorization: Bearer <jwt>\n"
     "   ./scripts/mint-query-token.sh --json                              # raw token JSON (has expires_in)\n"
     "   ```\n"
     "   The script also prints the **Gateway MCP URL** on stderr:\n"

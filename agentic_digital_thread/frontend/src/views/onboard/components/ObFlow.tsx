@@ -27,7 +27,14 @@ import { buildRemapBody } from '../payloads';
 import { useI18n } from '../../../lib/i18n';
 import { useStore } from '../../../lib/store';
 import { systemName, useSystemNamesVersion } from '../../../lib/system-names';
-import { obAttachFile, obSendChat, obSubmitCredentials, welcomeSubmit } from '../chat';
+import {
+  obAttachFile,
+  obCancelAction,
+  obConfirmAction,
+  obSendChat,
+  obSubmitCredentials,
+  welcomeSubmit,
+} from '../chat';
 import {
   obAskAbout,
   obCancelActive,
@@ -157,6 +164,65 @@ const AttachIcon = () => (
     <path d="M15.5 10l-6.4 6.4a3.5 3.5 0 01-5-5L10.6 5a2.3 2.3 0 013.3 3.3L7.5 14.7a1.2 1.2 0 01-1.7-1.7L12.2 6.6" />
   </svg>
 );
+
+/** A destructive chat action waiting on the user (security audit 1202,
+ * 03/F8). Only this card's Confirm runs it; the chat agent cannot. */
+export function ActionConfirmation({
+  entry,
+}: {
+  entry: Extract<FlowEntry, { kind: 'actionConfirmation' }>;
+}) {
+  const { card, status, resultText } = entry;
+  const done = status === 'confirmed' || status === 'cancelled' || status === 'failed';
+  return (
+    <div
+      className="ob-action-confirmation"
+      role="group"
+      aria-label={card.title}
+      style={{
+        padding: '1rem',
+        background: 'var(--surface)',
+        border: '1px solid var(--red,#f87171)',
+        borderRadius: 8,
+        margin: '0.5rem 0',
+      }}
+    >
+      <div style={{ fontWeight: 600, marginBottom: '0.5rem' }}>{card.title}</div>
+      <div style={{ fontSize: '0.85rem', color: 'var(--muted)', marginBottom: '0.75rem' }}>
+        {card.detail}
+      </div>
+      {!done && (
+        <div style={{ display: 'flex', gap: '0.5rem' }}>
+          <button
+            className="ob-btn ob-btn-danger"
+            disabled={status === 'working'}
+            onClick={() => void obConfirmAction(entry.id, card.action_id)}
+          >
+            {card.confirm_label}
+          </button>
+          <button
+            className="ob-btn"
+            disabled={status === 'working'}
+            onClick={() => void obCancelAction(entry.id, card.action_id)}
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+      {resultText && (
+        <div
+          className="ob-action-confirmation-result"
+          style={{
+            fontSize: '0.85rem',
+            color: status === 'failed' ? 'var(--red,#f87171)' : 'var(--muted)',
+          }}
+        >
+          {resultText}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function CredentialForm({
   entry,
@@ -973,6 +1039,8 @@ function EntryBody({ entry }: { entry: FlowEntry }) {
       return <ChatCheckpoint entry={entry} />;
     case 'credentialForm':
       return <CredentialForm entry={entry} />;
+    case 'actionConfirmation':
+      return <ActionConfirmation entry={entry} />;
     case 'cta':
       return (
         <div className="ob-seed-chips" style={{ padding: '0.5rem 0' }}>

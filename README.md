@@ -306,7 +306,7 @@ The reference architecture implements defense-in-depth controls:
 | **Edge** | AWS WAF | The ADT application, ERP dashboard, and HighByte UI CloudFront distributions use an AWS WAF web ACL with AWS Managed Rules (Common, KnownBadInputs, IpReputation). |
 | **Authentication** | Amazon Cognito + OAuth2 | Human browser surfaces use Cognito Authorization@Edge: ERP and HighByte when deployed, and ADT by default (unless explicit/sticky configuration turns it off). Unauthenticated browsers are redirected to the hosted UI; ADT `/api/*` and `/health`, plus HighByte machine paths (`/mcp*`, `/i3x*`, `/i3X*`, `/data/*`), bypass the browser gate and retain their own 401/bearer auth. Machine-to-machine AgentCore traffic uses OAuth. See [ADR-0070](docs/adr/0070-cognito-authorization-at-edge-default.md). |
 | **External identity provider** | Cognito OIDC identity provider (optional) | Bring your own OpenID Connect provider: `deploy.sh --oidc-issuer/--oidc-client-id/--oidc-secret-arn` adds one OIDC provider to every hosted-UI pool (ADT, ERP, HighByte) as a second sign-in button next to the local Cognito directory (`--oidc-only on` makes it the sole sign-in and skips the hosted-UI chooser). The client secret is a Secrets Manager dynamic reference (never in a template); external users arrive as `<ProviderName>_<subject>` with no pool groups, so per-system group enforcement fails closed until a group is granted. Sticky via SSM `/adt/oidc-*`. See [ADR-0072](docs/adr/0072-external-oidc-identity-provider-option.md) and [docs/deployment.md](docs/deployment.md#external-oidc-identity-provider-optional-sticky-default-off). |
-| **Identity propagation** | App-signed identity claim | Interactive turns carry a short-lived (≤5 min) app-signed user-identity claim to system agents, enabling optional per-system group enforcement (`SYSTEM_REQUIRED_GROUP`; unset = allow-all, and a half-configured policy fails closed). Demo-grade: the signing key is app-managed in AWS Secrets Manager and the gateway transport hop remains machine-to-machine OAuth. |
+| **Identity propagation** | App-signed identity claim | Interactive turns carry a short-lived (≤5 min) app-signed user-identity claim to system agents, enabling optional per-system group enforcement (`SYSTEM_REQUIRED_GROUP` on the system's runtime; unset = allow-all, and a half-configured policy fails closed). The app applies the same value to its own data routes (Digital Thread, metrics, dashboard panels), so a restricted system is hidden there too; see [docs/deployment.md](docs/deployment.md#connecting-your-own-data-sources). Demo-grade: the claim is signed with an asymmetric AWS KMS key (`alias/adt-identity-claim`), so system agents can verify a claim but cannot mint one, and the gateway transport hop remains machine-to-machine OAuth. |
 | **AI safety** | Amazon Bedrock Guardrails | Default guardrail with content filtering (sexual, violence, hate, insults, misconduct) and prompt-attack detection; bring your own guardrail through `GUARDRAIL_ID` for PII anonymization or topic denial. |
 | **Network** | VPC + flow logs | Private subnets for all data and compute; flow logs to Amazon CloudWatch. |
 | **Encryption** | In transit and at rest | HTTPS for all public web traffic through Amazon CloudFront; Amazon RDS `storage_encrypted=True`; secrets in AWS Secrets Manager. Inside the VPC, the hop from CloudFront (a VPC origin) to each internal Application Load Balancer (the ADT app, the ERP dashboard, HighByte), and from in-VPC callers such as the HighByte setup AWS Lambda function and the opt-in AWS Quick bridge runtime to those load balancers, is plain HTTP: the load balancers are not internet-facing and accept traffic only from the CloudFront VPC origin and named in-VPC security groups. The ALBs have no ALB-specific domain or certificate; optional custom-domain certificates terminate at CloudFront. For production, add an HTTPS listener with an AWS Certificate Manager certificate on each ALB, set the VPC origins to HTTPS only, and point the in-VPC callers at the HTTPS listener. |
@@ -397,15 +397,17 @@ own requirements.
   (the default edge sign-in) asks for the code and works. Until a later
   version adds the code step to the app's sign-in, keep edge sign-in on for
   any user who enrolls a device, and do not enroll one on the demo user.
-- **The Content-Security-Policy is report-only.** CloudFront sends the CSP in
-  a `Content-Security-Policy-Report-Only` header
-  ([`stacks/_edge_auth.py`](stacks/_edge_auth.py)), so a browser reports
-  violations but does not block them. The same policy serves several
-  different web apps (the ADT app, the Streamlit ERP dashboard and the
-  HighByte UI, some over WebSockets), and it has not been validated against
-  every asset each of them loads; enforced, a missing source breaks that
-  page. Watch the violation reports on your own deployment, adjust the
-  policy, then rename the header to `Content-Security-Policy` to enforce it.
+- **The ADT app's Content-Security-Policy still allows inline script.** The
+  ADT app gets an enforcing `Content-Security-Policy`
+  ([`stacks/_app_security_headers.py`](stacks/_app_security_headers.py))
+  that limits images to the app itself and blocks framing by other sites.
+  Its `script-src` keeps `'unsafe-inline'`, because answer charts run an
+  inline script in a sandboxed frame. The Streamlit ERP dashboard and the
+  HighByte UI still send a report-only policy
+  ([`stacks/_edge_auth.py`](stacks/_edge_auth.py)): a browser reports
+  violations there but does not block them. Watch the reports on your own
+  deployment, adjust the policy, then rename that header to
+  `Content-Security-Policy` to enforce it.
 - **The AWS Quick API (opt-in) has no AWS WAF web ACL.** Every method of
   the Quick REST API uses AWS IAM (SigV4) authorization, so only callers
   with credentials in your account can invoke it; there is no anonymous

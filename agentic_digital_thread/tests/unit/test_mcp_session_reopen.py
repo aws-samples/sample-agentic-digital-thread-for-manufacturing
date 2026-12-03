@@ -50,7 +50,11 @@ def tools_for(hub):
     loaded = []
 
     def load(system_id: str) -> dict:
-        tools, _ = system_agent._system_tools(system_id, "mcp", "", None, "MCP Server", CFG)
+        # A user MCP system keeps only allowlisted or read-only tools (audit
+        # 1202, 03/F3); these tests are about replay, so every hub tool is
+        # allowlisted for the user system.
+        cfg = {**CFG, "allowed_tools": ["NameSpace_MCP", *fh.CONFIG_TOOL_NAMES]}
+        tools, _ = system_agent._system_tools(system_id, "mcp", "", None, "MCP Server", cfg)
         loaded.append(tools[0].mcp_client)
         return {t.tool_name: t for t in tools}
     yield load

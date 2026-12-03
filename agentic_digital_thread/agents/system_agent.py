@@ -8787,9 +8787,8 @@ def _discover_mcp_tools(client) -> list:
 def _mcp_system_tools(connection_config: dict | None, system_id: str = "") -> list:
     """The MCP server's tools for this system's agent, through one client kept
     for the life of the runtime (:func:`_reopen_closed_mcp_session` lets it
-    survive a server restart). The built-in HighByte system keeps only its read
-    tools (``builtin_highbyte.read_only_tools``)."""
-    from .builtin_highbyte import read_only_tools
+    survive a server restart). Only the tools :func:`_model_facing_mcp_tools`
+    keeps reach the agent."""
     config = connection_config or {}
     if not config.get("url") and os.environ.get("CONNECTION_SECRET_ARN"):
         config = _fetch_credentials(os.environ["CONNECTION_SECRET_ARN"])
@@ -8807,8 +8806,24 @@ def _mcp_system_tools(connection_config: dict | None, system_id: str = "") -> li
         url, headers=headers, httpx_client_factory=capped_mcp_http_client_factory,
     ))
     _reopen_closed_mcp_session(client, system_id)
-    return read_only_tools(system_id, _discover_mcp_tools(client),
-                           lambda tool: getattr(tool, "tool_name", None))
+    return _model_facing_mcp_tools(system_id, _discover_mcp_tools(client), config)
+
+
+def _model_facing_mcp_tools(system_id: str, tools: list, config: dict) -> list:
+    """The discovered tools a model may call (``mcp_tool_policy``: the
+    built-in HighByte read tools, else the system's ``allowed_tools``, else
+    the tools annotated read-only), with each user server's description
+    fenced as untrusted text (audit 1202, 03/F3)."""
+    from .mcp_tool_policy import fence_description, permitted_tools
+    kept = permitted_tools(
+        system_id, tools, name=lambda tool: getattr(tool, "tool_name", None),
+        annotations=lambda tool: getattr(getattr(tool, "mcp_tool", None), "annotations", None),
+        connection_config=config)
+    for tool in kept:
+        spec = getattr(tool, "mcp_tool", None)
+        if spec is not None and getattr(spec, "description", None):
+            spec.description = fence_description(system_id, spec.description)
+    return kept
 
 
 def _replay_safe_mcp_tools() -> frozenset:

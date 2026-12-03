@@ -53,7 +53,9 @@ from stacks._edge_auth import (
     deploy_edge_auth,
     edge_behavior_parts,
     edge_http_headers,
+    guarded_behavior,
 )
+from stacks._app_security_headers import AppSecurityHeaders, I3X_EXPLORER_PATH
 from stacks._graph_access import graph_data_plane_statement
 from stacks._os_patch import patched_image_options
 from stacks._quick_header_strip import (
@@ -91,6 +93,27 @@ QUICK_GATEWAY_TOKEN_REF_ENV = "QUICK_GATEWAY_TOKEN_REF"  # nosec B105 - env var 
 # permissions-management grant on '*' carries a condition), so the role
 # carries no checkov skip: the Workshop Studio scanner counts every skip in
 # its rule set as a finding (stacks/_checkov_skips.py).
+
+
+#: App task env that turns the app's local password sign-in off (audit 01/F4;
+#: the app worker's agents/auth side reads the same name).
+LOCAL_LOGIN_DISABLED_ENV = "AUTH_LOCAL_LOGIN_DISABLED"
+
+#: Every SSM parameter the app writes (agents/: put_parameter and
+#: SsmSettingsStore call sites; tests/test_app_ssm_write_scope.py keeps the
+#: two in step). The task role may PutParameter on exactly these names.
+APP_WRITTEN_SSM_PARAMETERS = (
+    "/adt/branding-company",
+    "/adt/branding-tagline",
+    "/adt/demo-enabled",
+    "/adt/feedback-exploration-enabled",
+    "/adt/guided-onboarding-dismissed",
+    "/adt/live-updates-enabled",
+    "/adt/live-updates-interval",
+    "/adt/llm-agent-model",
+    "/adt/llm-memory-model",
+    "/adt/llm-orchestrator-model",
+)
 
 
 #: The resource-addressable bedrock-agentcore actions the app task calls, by
@@ -215,6 +238,9 @@ class ADTComputeStack(Stack):
         # --- Default Bedrock Guardrail (applied to model-generated content) ---
         self._create_guardrail()
 
+        # --- The onboarding runtime's read on the demo DB owner secrets ---
+        self._grant_onboarding_demo_db_secret_reads()
+
         # --- ECS Fargate ---
         self._create_ecs_service()
 
@@ -327,7 +353,9 @@ class ADTComputeStack(Stack):
         redirect carries the same security headers."""
         if not self.edge_auth_enabled:
             return None
-        return edge_http_headers(allow_websockets=False)
+        # The enforcing CSP comes from the response headers policy, so no
+        # second report-only copy from the edge function.
+        return edge_http_headers(allow_websockets=False, report_only_csp=False)
 
     def _create_edge_auth(self) -> None:
         """Deploy the shared auth-only SAR application and edge versions."""
@@ -636,7 +664,9 @@ class ADTComputeStack(Stack):
             # Without this, a rebuilt bundle gives this image a new tag.
             exclude=["static/"],
         )
-        runtime_asset.repository.grant_pull(self.agentcore.runtime_role)
+        # The orchestrator runs this image under its own role (audit 04/#4).
+        for role in self.agentcore.runtime_roles:
+            runtime_asset.repository.grant_pull(role)
         return runtime_asset
 
     def _build_app_task_role(self, graph_id):
@@ -669,6 +699,7 @@ class ADTComputeStack(Stack):
                     ),
                 ]),
             })
+        self._grant_delegated_identity_key(role)
         return role
 
     def _attach_task_role_managed_policies(self, role, documents: dict) -> None:
@@ -762,12 +793,46 @@ class ADTComputeStack(Stack):
             ]),
         }
 
-    def _delegated_identity_key_resources(self) -> list:
-        """ADR-0079: the identity-claim signing-key ARN pattern, or []."""
-        if getattr(self.agentcore, "quick_oidc", None) is None:
-            return []
-        from stacks._quick_gateway_auth import identity_claim_key_arn_pattern
-        return [identity_claim_key_arn_pattern(self)]
+    def _delegated_identity_key_granted(self) -> bool:
+        """ADR-0079: the task role uses the identity-claim key only when the
+        Quick gateway accepts delegated user tokens."""
+        return getattr(self.agentcore, "quick_oidc", None) is not None
+
+    def _grant_delegated_identity_key(self, role) -> None:
+        """kms:GetPublicKey (verify the interceptor-minted claim on the
+        delegated-identity header) and kms:Sign (the onboarding agent test
+        mints the claim a chat turn would carry) on exactly the
+        identity-claim key, in the delegated-token mode only. The app holds
+        no key material (audit 04/#4)."""
+        if self._delegated_identity_key_granted():
+            self.agentcore.identity_claim_key.grant(role, "kms:GetPublicKey", "kms:Sign")
+
+    def _grant_onboarding_demo_db_secret_reads(self) -> None:
+        """Read on exactly the demo database owner secrets this deployment
+        has, for the onboarding runtime role (audit 04/#5).
+
+        The onboarding runtime's discover and test_connection tools resolve a
+        demo SQL System node's secret_arn (onboard_agent.discover ->
+        connection_resolver.resolve_connection), and the demo nodes point at
+        the seed RDS owner secret or the ERP Aurora owner secret. The grant
+        lives here, a standalone policy on the onboarding role, because this
+        stack already depends on the onboarding stack and on both databases
+        while the onboarding stack depends on neither (the same placement as
+        the onboarding group's 5432 rules, stacks/_db_access.py). The role's
+        name export is kept in every profile (stacks/onboarding_stack.py).
+        Read only; no deployment without a demo database gets the policy.
+        """
+        if self.onboarding is None:
+            return
+        arns = [database.db_secret.secret_arn
+                for database in (self.seed_db, self.erp_db) if database is not None]
+        if not arns:
+            return
+        iam.Policy(
+            self, "OnboardingDemoDbSecretRead",
+            roles=[self.onboarding.runtime_role],
+            statements=[iam.PolicyStatement(
+                actions=["secretsmanager:GetSecretValue"], resources=arns)])
 
     def _reader_secret_arns(self) -> list:
         """Every system-agent reader secret of the deployed demo databases."""
@@ -830,11 +895,8 @@ class ADTComputeStack(Stack):
                         # correct account for Athena/SiteWise cards. Scoped to
                         # agent-config/* (least-privilege).
                         f"arn:aws:secretsmanager:{self.region}:{self.account}:secret:adt/agent-config/*",
-                        # ADR-0079: ONLY when the Quick gateway accepts
-                        # delegated user tokens — the app verifies the
-                        # interceptor-minted identity claim with the signing
-                        # key (read BY NAME). Absent ⇒ template unchanged.
-                        *self._delegated_identity_key_resources(),
+                        # (The identity-claim key is a KMS key now:
+                        # _grant_delegated_identity_key.)
                     ],
                 ),
                 *self._secret_write_statements(),
@@ -1118,6 +1180,9 @@ class ADTComputeStack(Stack):
                 *self._agentcore_discovery_statements(),
                 *self._agentcore_logs_network_statements(),
             ]),
+            # Its own document: ten exact parameter ARNs would push the
+            # AgentCore document past the managed-policy size limit.
+            "AppSsmWrite": iam.PolicyDocument(statements=[self._app_ssm_write_statement()]),
         }
 
     def _agentcore_runtime_statements(self):
@@ -1188,9 +1253,16 @@ class ADTComputeStack(Stack):
                 # onboarding_stack; the `if self.onboarding` guard mirrors the
                 # ONBOARDING_GATEWAY_URL env below, which guards the same handle
                 # for the same reason (the kwarg carries a None default).
-                resources=[self.agentcore.runtime_role.role_arn] + (
+                # The orchestrator's own role too: the Admin LLM settings
+                # page updates the adt_orchestrator runtime, and
+                # update_agent_runtime re-sends its roleArn.
+                resources=[role.role_arn for role in self.agentcore.runtime_roles] + (
                     [self.onboarding.runtime_role.role_arn]
                     if self.onboarding else []),
+                # Only to AgentCore (audit 04/#4): the roles may not be
+                # passed to another service (a Lambda, an EC2 profile).
+                conditions={"StringEquals": {
+                    "iam:PassedToService": "bedrock-agentcore.amazonaws.com"}},
             ),
             iam.PolicyStatement(
                 actions=["cognito-idp:DescribeUserPoolClient"],
@@ -1269,12 +1341,22 @@ class ADTComputeStack(Stack):
                 actions=["ssm:GetParameter", "ssm:GetParameters"],
                 resources=[f"arn:aws:ssm:{self.region}:{self.account}:parameter/adt/*"],
             ),
-            # SSM: write settings (branding, LLM config) from Admin tab
-            iam.PolicyStatement(
-                actions=["ssm:PutParameter"],
-                resources=[f"arn:aws:ssm:{self.region}:{self.account}:parameter/adt/*"],
-            ),
         ]
+
+    def _app_ssm_write_statement(self):
+        """SSM: write the settings the Admin tab saves (branding, LLM models,
+        demo and live-update toggles, two onboarding and feedback switches),
+        each by exact name. Never parameter/adt/*: that also covers the sticky
+        deploy-time settings app.py and deploy.sh read back on a flag-less
+        deploy (edge auth, the external OIDC IdP, the Quick OIDC issuer, the
+        cross-account role, the custom domain), so a compromised task could
+        change identity configuration the operator's next deploy applies
+        (audit 04/#3)."""
+        return iam.PolicyStatement(
+            actions=["ssm:PutParameter"],
+            resources=[f"arn:aws:ssm:{self.region}:{self.account}:parameter{name}"
+                       for name in APP_WRITTEN_SSM_PARAMETERS],
+        )
 
     def _agentcore_logs_network_statements(self):
         """CloudWatch Logs, EC2 describe, and Cognito pool-describe statements."""
@@ -1408,17 +1490,17 @@ class ADTComputeStack(Stack):
             **self._env_modes_and_misc(),
             **self._env_quick_integration(),
             **self._env_delegated_identity_key(),
+            **self._env_security(),
         }
 
     def _env_delegated_identity_key(self):
         """ADR-0079: ``IDENTITY_CLAIM_KEY_READABLE=1`` exactly when the task
-        role is granted read on the identity-claim signing key (decided by
-        ``_delegated_identity_key_resources``, so the flag and the grant
-        cannot drift). The app's by-name readers (the delegated-identity
-        verifier and the onboarding agent test) read the key only when it is
-        set: without the grant every read is AccessDenied. Absent ⇒ the
-        template is unchanged."""
-        if not self._delegated_identity_key_resources():
+        role is granted the identity-claim KMS key (decided by
+        ``_delegated_identity_key_granted``, so the flag and the grant cannot
+        drift). The app's key users (the delegated-identity verifier and the
+        onboarding agent test) call KMS only when it is set: without the
+        grant every call is AccessDenied. Absent ⇒ the template is unchanged."""
+        if not self._delegated_identity_key_granted():
             return {}
         from stacks._quick_gateway_auth import IDENTITY_CLAIM_KEY_READABLE_ENV
         return {IDENTITY_CLAIM_KEY_READABLE_ENV: "1"}
@@ -1715,6 +1797,30 @@ class ADTComputeStack(Stack):
             **({"APP_VERSION": app_version} if (app_version := self.node.try_get_context("app_version")) else {}),
         }
 
+    def _env_security(self):
+        """Security inputs the app reads (audit 01/F4, 03).
+
+        * ``AUTH_LOCAL_LOGIN_DISABLED=true`` with oidc_only and no
+          allow_local_login: the app answers 403 on POST /api/auth/login (the
+          adt-app pool then has no ADT user and its login client no password
+          flow, ADTAgentCoreStack._harden_app_sign_in). Absent otherwise.
+        * ``ADT_VPC_CIDRS``: the VPC's CIDR blocks, comma separated; the app's
+          outbound URL guard refuses each block's base+2 address (the VPC DNS
+          resolver). The VPC has one block.
+        """
+        env = {"ADT_VPC_CIDRS": self.network_stack.vpc.vpc_cidr_block}
+        if not getattr(self.agentcore, "local_login_enabled", True):
+            env[LOCAL_LOGIN_DISABLED_ENV] = "true"
+        claim_key = getattr(self.agentcore, "identity_claim_key", None)
+        if claim_key is not None:
+            # The app builds the env of every system runtime it onboards from
+            # its own env (RuntimeEnvSources.from_ambient). Without the key
+            # ARN here a newly onboarded system could not verify claims until
+            # the next deploy.sh run, and a group-restricted one refused
+            # every caller. The app only passes the ARN on; it does not sign.
+            env["SYSTEM_IDENTITY_CLAIM_SECRET_ARN"] = claim_key.key_arn
+        return env
+
     def _app_container_secrets(self, token_secrets):
         """Injected container secrets: bearer tokens, quick links, DB passwords."""
         return {
@@ -1971,30 +2077,47 @@ class ADTComputeStack(Stack):
         """
         policy = cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER
         strip = quick_header_strip_associations(create_quick_header_strip(self))
+        # Security headers on EVERY behavior (audit 04/#7, 05/#5).
+        headers = AppSecurityHeaders(self, region=self.region)
         if not self.edge_auth_enabled:
-            common = dict(
-                origin=alb_origin,
-                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-                cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
-                origin_request_policy=policy,
-                allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL,
-            )
-            return cloudfront.BehaviorOptions(**common, function_associations=strip), {}
+            return self._edge_off_behaviors(alb_origin, policy, strip, headers)
         common, default, additional = edge_behavior_parts(
             origin=alb_origin,
             versions=self.edge_versions,
             origin_request_policy=policy,
+            response_headers_policy=headers.app,
         )
         no_auth = cloudfront.BehaviorOptions(**common)
         api = cloudfront.BehaviorOptions(**common, function_associations=strip)
+        explorer = guarded_behavior(
+            origin=alb_origin, versions=self.edge_versions, origin_request_policy=policy,
+            response_headers_policy=headers.explorer)
         # /js/vendor/* holds ONLY vendored open-source libraries (Chart.js).
         # Answer charts render in a sandbox="allow-scripts" iframe whose OPAQUE
         # origin sends no edge cookies, so under CheckAuth the script request
         # was 307'd to Cognito and every chart failed to load (live-found
         # 2026-09-24, test_charts e2e). Public library code carries no data.
         additional.update({"/api/*": api, "/health": no_auth,
-                           "/js/vendor/*": no_auth})
+                           "/js/vendor/*": no_auth, I3X_EXPLORER_PATH: explorer})
         return default, additional
+
+    @staticmethod
+    def _edge_off_behaviors(alb_origin, policy, strip, headers):
+        """Edge auth off: the default behavior serves every path and strips
+        x-quick-auth; the i3X explorer (its own meta CSP, so the headers
+        policy without one) strips it too, so no behavior forwards it."""
+        common = dict(
+            origin=alb_origin,
+            viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+            cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
+            origin_request_policy=policy,
+            allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL,
+        )
+        explorer = cloudfront.BehaviorOptions(
+            **common, function_associations=strip, response_headers_policy=headers.explorer)
+        default = cloudfront.BehaviorOptions(
+            **common, function_associations=strip, response_headers_policy=headers.app)
+        return default, {I3X_EXPLORER_PATH: explorer}
 
     def _create_web_acl(self):
         """WAF managed rules plus ADT's 64-KB body inspection exception."""
@@ -2005,6 +2128,8 @@ class ADTComputeStack(Stack):
             body_inspection_limit="KB_64",
             count_common_rules=("SizeRestrictions_BODY",),
             bare_callback_redirect_headers=self.edge_headers,
+            # Per-IP rate limit on the app's sign-in routes (audit 04/#8).
+            auth_rate_limit=True,
         )
 
     def _restrict_alb_ingress_to_cloudfront(self, alb_sg, distribution):

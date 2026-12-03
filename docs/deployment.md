@@ -372,21 +372,45 @@ reached only by employees — add `--oidc-only on`:
 This removes `COGNITO` from **every** edge OAuth client, leaving the external
 provider as its sole identity provider. Cognito then **skips the hosted-UI
 chooser**: `/oauth2/authorize` answers with an immediate redirect to the
-provider, so an unauthenticated browser lands on the corporate sign-in page
-and no local-password form is reachable on the surface. Everything else — the provider resource, the
-secret reference, the token lifetimes, the callback updater — is byte-identical
-to the two-button configuration. The flag is sticky (SSM `/adt/oidc-only`,
-`true`/`false`); `--oidc-only off` restores the two-button hosted UI. It
-requires the provider trio (given now or already sticky) and fails the deploy
-otherwise, because a client with no identity provider at all would lock
-every user out.
+provider, so an unauthenticated browser lands on the corporate sign-in page.
+The flag is sticky (SSM `/adt/oidc-only`, `true`/`false`); `--oidc-only off`
+restores the two-button hosted UI. It requires the provider trio (given now
+or already sticky) and fails the deploy otherwise, because a client with no
+identity provider at all would lock every user out.
+
+With `--oidc-only on` the ADT app's **own** password sign-in is off as well,
+so the corporate provider (with its MFA and conditional access) is the only
+way into the app:
+
+- the `adt-app` pool has no `ADT` demo user (turning the flag on in place
+  deletes it);
+- the `adt-app-client` login client has no password flow, so a local user
+  cannot get a token from Cognito directly with its public client id;
+- the app task carries `AUTH_LOCAL_LOGIN_DISABLED=true` and
+  `POST /api/auth/login` answers 403.
+
+Give the first administrator the role by adding their federated user to the
+`Admin` group of the `adt-app` pool (it appears after their first sign-in,
+named after the provider). The ERP dashboard and HighByte UI pools keep their
+own local demo users, but no edge client offers them a password form.
+
+The CLI eval and smoke lanes sign in with the `ADT` user through
+`/api/auth/login`. To keep them on an `--oidc-only` deployment, add
+`--allow-local-login on` (sticky, SSM `/adt/allow-local-login`):
+
+```bash
+./deploy.sh --profile <YOUR_PROFILE> --region <YOUR_REGION> --oidc-only on --allow-local-login on
+```
+
+That keeps the demo user, the password flow and the login route, and the
+hosted UI still offers only the corporate provider. `--allow-local-login off`
+removes them again.
 
 Two things to keep in mind:
 
 - **The local demo credentials stop working on the hosted UI.** The
-  `adt-demo-password` users (including the `ADT` user) cannot sign in through
-  the browser gate; `/api/*` keeps its own bearer/basic auth, so the
-  CLI eval and smoke lanes are unaffected.
+  `adt-demo-password` users cannot sign in through the browser gate, and
+  without `--allow-local-login on` the `ADT` user does not exist.
 - **Pick one audience per surface.** If the same deployment must serve both
   corporate users and people who only have a local Cognito account, keep the
   default two-button mode, or deploy a separate surface for each audience.
@@ -639,6 +663,31 @@ Amazon ECS task and the AgentCore runtimes run in private subnets). For a source
 in another VPC or on-prem, add the appropriate routing/peering/VPN and open the
 relevant security group; for a managed database, place it where the app's
 security group can reach it, and store credentials in AWS Secrets Manager.
+
+**Restricting a system to one group (optional):** set the environment
+variable `SYSTEM_REQUIRED_GROUP` to a Cognito group name on that system's
+AgentCore runtime (`adt_<system_id>`). That one value controls both paths
+to the system's data:
+
+- In chat (and Amazon Quick), the system agent refuses tool calls from
+  anyone outside the group
+  ([ADR-0049](adr/0049-user-identity-propagation-app-signed-claim.md)).
+- In the app's own routes (Digital Thread resolve, the entity picker,
+  metric resolves, the dashboard panels), the app reads the same value from
+  the runtime and leaves the system out for anyone outside the group. The
+  dashboard overview (`GET /api/dashboard`, including its connected-system
+  list), the shared dashboard cards and every background job (scheduled
+  prompts, cache warmers, live card updates) leave out every restricted
+  system, even for members, because one cached copy serves every user.
+  The app re-reads the values every minute. If it cannot read them it
+  keeps the last values it read for up to 15 minutes, and after that it
+  reads no system at all until it can read them again.
+- While a deploy turns on claim signing for the first time, the orchestrator
+  is updated a few steps before the system runtimes. A system with a
+  required group refuses chat turns in that window, until the deploy
+  finishes.
+- The live MQTT feed belongs to no system. To restrict it with a system,
+  set `ADT_MQTT_SYSTEM_ID` on the app's ECS task to that system's id.
 
 **Connector types (current):** PostgreSQL/Aurora (SQL), MCP servers, Amazon
 Athena, AWS IoT SiteWise (Direct, IAM-role), AWS IoT SiteWise (i3X, endpoint +

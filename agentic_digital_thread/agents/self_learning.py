@@ -1383,6 +1383,21 @@ _NEVER_AUTO_ACCEPT_TYPES = (
 _NEVER_AUTO_ACCEPT_SOURCES = ("user-feedback", "answer-audit", "conversation",
                               "user")
 
+#: Proposal provenances a steward always decides (audit 1202, 03/F7). The
+#: orchestrator's digital-thread tools (save_value_mapping, save_correlation)
+#: file proposals the model wrote while reading source data, so text in a
+#: source row can steer them. They keep ``source="agent"`` (the shared agent
+#: lifecycle) and are told apart by this provenance; the other agent
+#: pipelines (onboarding, value promotion, drift) keep auto-accept.
+ORCHESTRATOR_TOOL_PROVENANCE = "orchestrator-tool"
+_NEVER_AUTO_ACCEPT_PROVENANCES = frozenset({ORCHESTRATOR_TOOL_PROVENANCE})
+
+
+def _steward_only(item: dict) -> bool:
+    """Whether a pending proposal may only be accepted by a steward."""
+    return (item.get("source", "") in _NEVER_AUTO_ACCEPT_SOURCES
+            or item.get("provenance", "") in _NEVER_AUTO_ACCEPT_PROVENANCES)
+
 
 # ADR-0063 D1 — ONE bounded probe behind target verification, generalized from
 # the ADR-0051 P4 UUID-ONLY check to ANY target shape. Measured cause: a steward
@@ -1678,7 +1693,7 @@ def _maybe_auto_accept(mapping_id: str, item: dict) -> bool:
             return False
         if item.get("quarantined") == "true":
             return False  # ADR-0042 D2: frozen until a HUMAN accept/reject — never auto
-        if item.get("source", "") in _NEVER_AUTO_ACCEPT_SOURCES:
+        if _steward_only(item):
             return False  # untrusted-input source: steward accept ONLY
         ptype = item.get("proposed_type", "")
         if ptype in _NEVER_AUTO_ACCEPT_TYPES:
@@ -1727,7 +1742,7 @@ def sweep_auto_accept() -> dict:
     for m in get_pending_mappings():
         if m.get("quarantined") == "true":
             continue  # ADR-0042 D2: frozen until a HUMAN accept/reject — never auto
-        if m.get("source", "") in _NEVER_AUTO_ACCEPT_SOURCES:
+        if _steward_only(m):
             continue  # untrusted-input source: steward accept ONLY
         ptype = m.get("proposed_type", "")
         if ptype in _NEVER_AUTO_ACCEPT_TYPES:

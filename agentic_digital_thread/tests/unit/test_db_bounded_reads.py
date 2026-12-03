@@ -297,6 +297,9 @@ def test_discovery_uses_estimates_and_counts_only_without_statistics(monkeypatch
     # connect (the test_onboard_agent_discover_resolve idiom).
     from agents import pgdriver
     monkeypatch.setattr(pgdriver, "connect", lambda *a, **k: conn)
+    # discover connects pinned to the validated address (audit 1202, 03/F4).
+    monkeypatch.setattr("agents.connection_security.validate_connection_target",
+                        lambda *a, **k: "")
     monkeypatch.setattr(oa, "_fetch_credentials", lambda *_a, **_k: {}, raising=False)
     result = oa._discover_postgres(
         {"id": "erp", "schema": "erp_data"},

@@ -278,16 +278,22 @@ def test_an_existing_hub_with_configuration_tools_still_gives_only_the_read_tool
     assert [t["name"] for t in found["tables"]] == ["NameSpace_MCP"]
 
 
-def test_any_other_mcp_system_keeps_every_tool(hub):
-    cfg = {"url": HB_MCP, "token": fh.KEY, "auth_scheme": "bearer"}
+def test_any_other_mcp_system_keeps_only_allowed_or_read_only_tools(hub):
+    """Security audit 1202, 03/F3: another MCP system no longer keeps every
+    tool. The fake hub annotates none of its tools read-only, so only an
+    integrator's ``allowed_tools`` lets one through, and discovery calls and
+    lists nothing else (it names the rest in ``withheld_tools``)."""
+    cfg = {"url": HB_MCP, "token": fh.KEY, "auth_scheme": "bearer",
+           "allowed_tools": ["NameSpace_MCP"]}
     tools, _ = system_agent._system_tools("plant-uns", "mcp", "", None, "MCP Server", cfg)
     try:
-        assert _tool_names(tools) == sorted(["NameSpace_MCP", *fh.CONFIG_TOOL_NAMES])
+        assert _tool_names(tools) == ["NameSpace_MCP"]
     finally:
         tools[0].mcp_client.stop(None, None, None)
     found = onboard_agent._discover_mcp(onboard._mcp_entry(HB_MCP, fh.KEY, "bearer"),
                                         system_id="plant-uns")
-    assert {t["name"] for t in found["tables"]} == {"NameSpace_MCP", *fh.CONFIG_TOOL_NAMES}
+    assert found["tables"] == []
+    assert set(found["withheld_tools"]) == {"NameSpace_MCP", *fh.CONFIG_TOOL_NAMES}
 
 
 def test_a_fresh_hub_ships_with_configuration_tools_off():

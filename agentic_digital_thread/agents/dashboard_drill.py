@@ -23,7 +23,9 @@ snapshot — the fan-out adds no recurring per-viewer scan cost.
 """
 import logging
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+
+from . import system_access
 
 from . import metric_resolver as mr
 from .dashboard import (
@@ -140,7 +142,7 @@ def _machines_payload(plant: str) -> dict:
     return {"status": status, "systems": systems, "error": error}
 
 
-@router.get("/dashboard/line-state/machines")
+@router.get("/dashboard/line-state/machines", dependencies=[Depends(system_access.bind_caller)])
 async def dashboard_line_state_machines(plant: str = "all"):
     """Per-machine current state across ALL covering systems — the Line State
     click-to-drill (Task 2C), mirroring the ``dashboard_line_state`` fan-out.
@@ -164,7 +166,8 @@ async def dashboard_line_state_machines(plant: str = "all"):
     EVENT-LOOP OFFLOAD + TTL CACHE: the sweep runs in a worker thread via the
     shared ``line_state_cached`` (~20s TTL, single-flight; its own cache key —
     the drill payload differs from the panel's) so repeated drill clicks and
-    the panel don't stampede the resolver.
+    the panel don't stampede the resolver. Only systems the caller may read
+    contribute (``system_access``, bound by the route dependency).
     """
     return await mr.offload_resolver(
         line_state_cached, ("line-state-machines", plant), _machines_payload, plant)

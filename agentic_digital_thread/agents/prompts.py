@@ -12,14 +12,23 @@ from datetime import datetime, timezone
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
-from fastapi import APIRouter
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import demo
 from .storage import DashboardCardStorage, PromptTemplateStorage
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api")
+
+# Limits on what a caller can store (audit 1202, 02/A1 and A2, 03/F1).
+# A prompt's text goes to the orchestrator on every run, so it is capped;
+# the synthesize input is capped for the same cost reason.
+MAX_PROMPT_TEXT_CHARS = 8000
+MAX_SYNTHESIZE_CHARS = 40000
+MAX_SCHEDULE_TEXT_CHARS = 200
+# How many of one caller's prompts may carry a schedule at the same time.
+MAX_SCHEDULED_PROMPTS_PER_USER = 10
 
 _prompt_store: PromptTemplateStorage | None = None
 _card_store: DashboardCardStorage | None = None
@@ -41,10 +50,17 @@ def init(prompt_table: str | None, card_table: str | None, execute_fn, video_fn=
     _video_fn = video_fn
     _scheduler = AsyncIOScheduler()
 
-    # Re-register any existing scheduled prompts
+    # Re-register any existing scheduled prompts. A stored value that is not a
+    # valid schedule (written before validation existed, or by hand) is logged
+    # and skipped: one bad row must never stop the app from starting.
     for prompt in _prompt_store.list_all():
         if prompt.get("schedule"):
-            _add_scheduler_job(prompt["template_id"], prompt["schedule"])
+            try:
+                _add_scheduler_job(prompt["template_id"], prompt["schedule"])
+            except (ValueError, KeyError, TypeError) as exc:
+                logger.warning(
+                    "Skipping stored schedule for prompt %s: %s",
+                    prompt.get("template_id"), exc)
 
 
 # ---------------------------------------------------------------------------
@@ -52,12 +68,26 @@ def init(prompt_table: str | None, card_table: str | None, execute_fn, video_fn=
 # ---------------------------------------------------------------------------
 
 class SavePromptRequest(BaseModel):
-    text: str
-    title: str = ""
-    category: str = "general"
-    required_systems: list[str] = []
+    """Create body. A schedule is set only through POST /prompts/{id}/schedule,
+    which validates it; ``owner``, ``source`` and ``type`` are set by the
+    server. Unknown keys are ignored (older clients may still send them)."""
+    text: str = Field(min_length=1, max_length=MAX_PROMPT_TEXT_CHARS)
+    title: str = Field(default="", max_length=200)
+    category: str = Field(default="general", max_length=100)
+    required_systems: list[str] = Field(default_factory=list, max_length=50)
     pinned: bool = False
-    schedule: str | None = None
+
+
+class UpdatePromptRequest(BaseModel):
+    """PUT body: only the fields a user edits. ``template_id``, ``source``,
+    ``type``, ``owner`` and ``schedule`` are refused (extra=forbid), so an
+    update can neither move a row nor change what kind of run it is."""
+    model_config = ConfigDict(extra="forbid")
+    text: str | None = Field(default=None, min_length=1, max_length=MAX_PROMPT_TEXT_CHARS)
+    title: str | None = Field(default=None, max_length=200)
+    category: str | None = Field(default=None, max_length=100)
+    required_systems: list[str] | None = Field(default=None, max_length=50)
+    pinned: bool | None = None
 
 
 class SynthesizeRequest(BaseModel):
@@ -65,7 +95,7 @@ class SynthesizeRequest(BaseModel):
 
 
 class ScheduleRequest(BaseModel):
-    schedule_text: str
+    schedule_text: str = Field(min_length=1, max_length=MAX_SCHEDULE_TEXT_CHARS)
 
 
 class PromptRunRequest(BaseModel):
@@ -95,17 +125,62 @@ def _invoke_llm(system_prompt: str, user_content: str) -> str:
                          system=system_prompt, max_tokens=1024).strip()
 
 
+_SINGLE_MINUTE = re.compile(r"\d{1,2}")
+
+
+def validated_cron(cron) -> CronTrigger:
+    """Parse a five-field cron expression with the scheduler's own parser and
+    return its trigger. Raises ``ValueError`` when the text is not a valid
+    expression, or when it would run more often than once an hour (the
+    minute field must be one number, so the job fires at most once per
+    hour). Every write path and the startup loop use this one check."""
+    if not isinstance(cron, str):
+        raise ValueError("schedule must be a string")
+    text = cron.strip()
+    trigger = CronTrigger.from_crontab(text)
+    if not _SINGLE_MINUTE.fullmatch(text.split()[0]):
+        raise ValueError("schedules may run at most once an hour")
+    return trigger
+
+
 def _add_scheduler_job(template_id: str, cron: str):
+    trigger = validated_cron(cron)
     job_id = f"prompt_{template_id}"
     if _scheduler.get_job(job_id):
         _scheduler.remove_job(job_id)
-    minute, hour, dom, month, dow = cron.split()
     _scheduler.add_job(
         _execute_scheduled_prompt,
-        CronTrigger(minute=minute, hour=hour, day=dom, month=month, day_of_week=dow),
+        trigger,
         id=job_id,
         args=[template_id],
     )
+
+
+def _caller(request: Request) -> tuple[str | None, bool]:
+    """``(user_id, is_admin)`` of the verified caller, from what the auth
+    middleware set. A request with no verified user gets ``(None, False)``,
+    which no ownership check accepts."""
+    user = getattr(request.state, "user", None)
+    return getattr(user, "user_id", None), bool(getattr(request.state, "is_admin", False))
+
+
+def _get_or_404(template_id: str) -> dict:
+    prompt = _prompt_store.get(template_id)
+    if not prompt:
+        raise HTTPException(status_code=404, detail="Prompt not found")
+    return prompt
+
+
+def _require_owner_or_admin(request: Request, prompt: dict) -> None:
+    """Allow an admin, or the user who created the prompt. Registry prompts
+    (the shared demo library) and legacy rows with no recorded owner can be
+    changed or run only by an admin."""
+    user_id, is_admin = _caller(request)
+    if is_admin:
+        return
+    owner = prompt.get("owner")
+    if prompt.get("source") == "registry" or not owner or owner != user_id:
+        raise HTTPException(status_code=403, detail="Only the prompt's owner or an admin can do that")
 
 
 def _now() -> str:
@@ -287,25 +362,36 @@ def list_prompts(source: str | None = None):
 
 
 @router.post("/prompts")
-def save_prompt(req: SavePromptRequest):
+def save_prompt(req: SavePromptRequest, request: Request):
+    user_id, _is_admin = _caller(request)
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Unauthorized")
     item = {
+        **req.model_dump(),
         "template_id": str(uuid.uuid4()),
         "source": "user",
+        "owner": user_id,
         "created": _now(),
-        **req.model_dump(),
+        "schedule": None,
     }
     _prompt_store.save(item)
     return item
 
 
 @router.put("/prompts/{template_id}")
-def update_prompt(template_id: str, updates: dict):
-    _prompt_store.update(template_id, updates)
+def update_prompt(template_id: str, updates: UpdatePromptRequest, request: Request):
+    prompt = _get_or_404(template_id)
+    _require_owner_or_admin(request, prompt)
+    changes = updates.model_dump(exclude_unset=True)
+    if changes:
+        _prompt_store.update(template_id, changes)
     return {"success": True}
 
 
 @router.delete("/prompts/{template_id}")
-def delete_prompt(template_id: str):
+def delete_prompt(template_id: str, request: Request):
+    prompt = _get_or_404(template_id)
+    _require_owner_or_admin(request, prompt)
     _prompt_store.delete(template_id)
     job_id = f"prompt_{template_id}"
     if _scheduler and _scheduler.get_job(job_id):
@@ -314,8 +400,9 @@ def delete_prompt(template_id: str):
 
 
 @router.post("/prompts/{template_id}/execute")
-def execute_prompt(template_id: str, run: PromptRunRequest | None = None):
-    prompt = _prompt_store.get(template_id)
+def execute_prompt(template_id: str, request: Request, run: PromptRunRequest | None = None):
+    prompt = _get_or_404(template_id)
+    _require_owner_or_admin(request, prompt)
     result, is_video = _run_prompt(prompt, run)
     card = None
     if prompt.get("pinned"):
@@ -325,7 +412,11 @@ def execute_prompt(template_id: str, run: PromptRunRequest | None = None):
 
 @router.post("/prompts/synthesize")
 def synthesize_prompt(req: SynthesizeRequest):
-    conversation = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in req.messages)
+    conversation = "\n".join(
+        f"{str(m.get('role', '')).upper()}: {m.get('content', '')}" for m in req.messages)
+    # Bound what one request sends to the model: keep the most recent part
+    # of a long conversation, which is what the saved prompt should capture.
+    conversation = conversation[-MAX_SYNTHESIZE_CHARS:]
     text = _invoke_llm(
         "You are a prompt engineer. Given this conversation between a user and an AI assistant "
         "about manufacturing data, distill it into a single, self-contained prompt that would "
@@ -335,29 +426,73 @@ def synthesize_prompt(req: SynthesizeRequest):
     return {"prompt": text}
 
 
+def _scheduled_count(owner: str, excluding: str) -> int:
+    return sum(
+        1 for p in _prompt_store.list_all()
+        if p.get("owner") == owner and p.get("schedule") and p.get("template_id") != excluding
+    )
+
+
 @router.post("/prompts/{template_id}/schedule")
-def schedule_prompt(template_id: str, req: ScheduleRequest):
+def schedule_prompt(template_id: str, req: ScheduleRequest, request: Request):
+    prompt = _get_or_404(template_id)
+    _require_owner_or_admin(request, prompt)
+    user_id, is_admin = _caller(request)
+    if not is_admin and _scheduled_count(user_id, template_id) >= MAX_SCHEDULED_PROMPTS_PER_USER:
+        raise HTTPException(
+            status_code=409,
+            detail=f"You already have {MAX_SCHEDULED_PROMPTS_PER_USER} scheduled prompts")
     cron = _invoke_llm(
         'Convert this natural language schedule to a cron expression. Return ONLY the cron '
         'expression (5 fields: minute hour day_of_month month day_of_week), nothing else. '
+        'Schedules run at most once an hour, so the minute field is always one number. '
         'Examples: "every weekday at 7am" -> "0 7 * * 1-5", '
         '"twice daily at 8am and 2pm" -> "0 8,14 * * *"',
         req.schedule_text,
     )
+    # The model's output is untrusted text: validate it before it is stored,
+    # so a bad value can never reach the startup loop.
+    try:
+        validated_cron(cron)
+    except ValueError as exc:
+        logger.info("Refused schedule for prompt %s: %s", template_id, exc)
+        raise HTTPException(
+            status_code=400,
+            detail="Could not turn that into a valid schedule. Schedules run at "
+                   "most once an hour; try wording like 'every weekday at 7am'.") from None
+    cron = cron.strip()
     _prompt_store.update(template_id, {"schedule": cron})
     _add_scheduler_job(template_id, cron)
     return {"cron": cron, "schedule_text": req.schedule_text}
 
 
 @router.get("/dashboard-cards")
-def list_cards():
-    return _card_store.list_all()
+def list_cards(request: Request):
+    """Every pinned card, each with ``can_refresh`` for THIS caller (owner of
+    the card's prompt, or an admin) so the dashboard only offers Refresh to
+    someone the refresh route will accept."""
+    return [_with_can_refresh(request, card) for card in _card_store.list_all()]
+
+
+def _with_can_refresh(request: Request, card: dict) -> dict:
+    prompt = _prompt_store.get(card.get("prompt_id", "")) if card.get("prompt_id") else None
+    try:
+        if prompt is None:
+            raise HTTPException(status_code=404)
+        _require_owner_or_admin(request, prompt)
+        allowed = True
+    except HTTPException:
+        allowed = False
+    return {**card, "can_refresh": allowed}
 
 
 @router.post("/dashboard-cards/{card_id}/refresh")
-def refresh_card(card_id: str, run: PromptRunRequest | None = None):
+def refresh_card(card_id: str, request: Request, run: PromptRunRequest | None = None):
     card = _card_store.get(card_id)
-    prompt = _prompt_store.get(card["prompt_id"])
+    if not card:
+        raise HTTPException(status_code=404, detail="Card not found")
+    prompt = _get_or_404(card.get("prompt_id", ""))
+    _require_owner_or_admin(request, prompt)
     result, is_video = _run_prompt(prompt, run)
     updated = _save_card(prompt, result, is_video=is_video)
     return updated

@@ -99,7 +99,11 @@ if [[ -n "$INCLUDE_OT" ]]; then
   [[ -n "$_HB_TOKEN" ]] && export HIGHBYTE_I3X_TOKEN="$_HB_TOKEN"
 fi
 
-ARGS=(--base-url "$BASE_URL" --password "$PASSWORD" --region "$REGION" --assert-runtimes)
+# The demo password reaches the harness through its ADT_PASSWORD env fallback,
+# never argv, which any user on the host can read in `ps` (audit 05/#7).
+export ADT_PASSWORD="$PASSWORD"
+unset PASSWORD
+ARGS=(--base-url "$BASE_URL" --region "$REGION" --assert-runtimes)
 [[ -n "$PROFILE" ]] && ARGS+=(--profile "$PROFILE")
 [[ -n "$SYSTEMS" ]] && ARGS+=(--systems "$SYSTEMS")
 [[ -n "$INCLUDE_OT" ]] && ARGS+=(--include-ot)

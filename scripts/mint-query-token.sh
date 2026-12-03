@@ -8,11 +8,12 @@
 # client_credentials client, the hosted-UI domain and the named gateway from
 # the account, so it keeps working after a redeploy changes the generated IDs.
 #
-# Usage:
-#   AWS_PROFILE=<your-profile> ./scripts/mint-query-token.sh            # prints "Authorization: Bearer ..."
-#   ./scripts/mint-query-token.sh --header                                  # same, header line only
+# Usage (the bearer is printed only when you ask for it with --header or
+# --json; never run either in CI, whose logs keep stdout):
+#   AWS_PROFILE=<your-profile> ./scripts/mint-query-token.sh --header   # prints "Authorization: Bearer ..."
 #   ./scripts/mint-query-token.sh --json                                    # raw token endpoint JSON
-#   ./scripts/mint-query-token.sh --quick [--json]                          # Quick's own token for adt-quick-gw
+#   ./scripts/mint-query-token.sh --quick --header                          # Quick's own token for adt-quick-gw
+# With no output flag the script mints nothing and exits 2.
 #
 # By default the token is the app's own adt-app-service-v2 token (scope
 # adt/query) for the shared gateway adt-query-gw: row (a) of
@@ -26,7 +27,7 @@
 # The original adt-app-service client is retired: no gateway accepts it.
 set -euo pipefail
 
-MODE="--header"
+MODE=""
 TARGET="query"
 for arg in "$@"; do
   case "$arg" in
@@ -35,6 +36,12 @@ for arg in "$@"; do
     *) echo "unknown argument: $arg (use --header | --json | --quick)" >&2; exit 2 ;;
   esac
 done
+# Audit 05/#7: the bearer reaches stdout (terminal scrollback, CI logs) only
+# when the operator asks for it.
+if [ -z "$MODE" ]; then
+  echo "pass --header (Authorization line) or --json (token JSON) to print the bearer" >&2
+  exit 2
+fi
 
 PROFILE="${AWS_PROFILE:-default}"
 REGION="${AWS_REGION:-us-east-1}"

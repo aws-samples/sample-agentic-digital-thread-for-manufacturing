@@ -392,14 +392,16 @@ def test_m3_pg_discover_of_a_registration_pins_the_validated_ip(cat, secrets, mo
     _register_pg()
     seen = []
 
-    def _connect(dsn, **kw):
-        seen.append((dsn, kw.get("hostaddr")))
+    def _connect(*a, **kw):
+        # Keyword arguments, never the raw DSN (audit 1202, 03/F4).
+        pinned = kw.pop("hostaddr", None)
+        seen.append((kw, pinned))
         raise RuntimeError("stop after connect")
     monkeypatch.setattr(onboard.pgdriver, "connect", _connect)
     body = DiscoverRequest(system_id=SID, connection_type="PostgreSQL")
     with pytest.raises(RuntimeError, match="stop after connect"):
         asyncio.run(onboard._discover_postgres_schema(body, SID, "", "lims", "PostgreSQL"))
-    assert seen == [(DSN, PINNED_IP)], seen
+    assert seen == [(cr.pg_connect_kwargs(DSN), PINNED_IP)], seen
 
 
 def test_m3_mcp_discover_validates_the_registered_url(cat, secrets, monkeypatch, httpx_spy):
@@ -497,20 +499,23 @@ def test_m5_demo_preflight_discover_and_sampling_never_call_the_helpers(
     import agents.demo.db_routing as routing
     cat.add({"id": "cmms", "name": "CMMS", "connection_type": "PostgreSQL",
              "schema": "cmms_maintenance", "status": "registered", "connection_origin": "demo"})
-    monkeypatch.setattr(routing, "demo_pg_dsn", lambda schema: f"seed-dsn-for-{schema}")
+    def _seed_dsn(schema):
+        return f"postgresql://seed:pw@seed-for-{schema}.example.com:5432/adt_demo"
+    monkeypatch.setattr(routing, "demo_pg_dsn", _seed_dsn)
     out = op._bootstrap_unregistered({"system_id": "cmms", "connection_string": "",
                                       "_unconfigured": True}, "cmms")
-    assert out["connection_string"] == "seed-dsn-for-cmms_maintenance"
+    assert out["connection_string"] == _seed_dsn("cmms_maintenance")
     assert db._records_conn_params_for_schema("cmms_maintenance") is None
     seen = []
     monkeypatch.setattr(onboard.pgdriver, "connect",
-                        lambda dsn, **k: seen.append((dsn, k)) or (_ for _ in ()).throw(
+                        lambda *a, **k: seen.append(k) or (_ for _ in ()).throw(
                             RuntimeError("stop")))
     body = DiscoverRequest(system_id="cmms", connection_type="PostgreSQL")
     with pytest.raises(RuntimeError):
         asyncio.run(onboard._discover_postgres_schema(body, "cmms", "", "cmms_maintenance",
                                                       "PostgreSQL"))
-    assert seen == [("seed-dsn-for-cmms_maintenance", {})], seen
+    # Keyword arguments, no pin for a demo DSN (audit 1202, 03/F4).
+    assert seen == [cr.pg_connect_kwargs(_seed_dsn("cmms_maintenance"))], seen
     assert no_registration_helpers == []
 
 

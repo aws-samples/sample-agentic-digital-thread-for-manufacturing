@@ -139,7 +139,8 @@ describe('UserMenu — consolidated controls', () => {
     const link = document.getElementById('admin-link') as HTMLAnchorElement;
     expect(link.getAttribute('href')).toBe('/admin.html');
     expect(link.getAttribute('target')).toBe('_blank');
-    expect(link.getAttribute('rel')).toBe('noopener');
+    // noreferrer as well (security audit 1202, 05 hardening).
+    expect(link.getAttribute('rel')).toBe('noopener noreferrer');
   });
 
   it('shows the display name and admin link for an admin; hides them logged out', async () => {
@@ -316,6 +317,52 @@ describe('UserMenu — underlying handlers', () => {
     );
     expect((document.getElementById('logout-btn') as HTMLButtonElement).disabled).toBe(false);
   });
+
+});
+
+// Security audit 1202 (05 hardening): the logout response's redirect field
+// is followed only when it is a same-origin path; anything else falls back to
+// the login form.
+describe('UserMenu — logout redirect allowlist', () => {
+  async function logoutWith(redirect: unknown): Promise<ReturnType<typeof vi.fn>> {
+    const replace = vi.fn();
+    vi.stubGlobal('location', { replace, origin: 'https://app.example.com', href: 'https://app.example.com/' });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/api/auth/me') return ok(ADMIN_ME);
+        if (url === '/api/auth/logout') return ok({ status: 'ok', redirect });
+        throw new Error(`unexpected URL: ${url}`);
+      }),
+    );
+    await render();
+    await open();
+    await act(async () => {
+      document
+        .getElementById('logout-btn')!
+        .dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await vi.waitFor(() => expect(replace).toHaveBeenCalledOnce());
+    return replace;
+  }
+
+  it('follows the edge sign-out path', async () => {
+    expect(await logoutWith('/signout')).toHaveBeenCalledWith('/signout');
+  });
+
+  for (const hostile of [
+    'https://attacker.example/phish',
+    '//attacker.example/phish',
+    '/\\attacker.example/phish',
+    'javascript:alert(1)',
+    ' /signout',
+    'signout',
+    42,
+  ]) {
+    it(`falls back to the login form for ${JSON.stringify(hostile)}`, async () => {
+      expect(await logoutWith(hostile)).toHaveBeenCalledWith('/login.html');
+    });
+  }
 });
 
 

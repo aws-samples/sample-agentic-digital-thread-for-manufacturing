@@ -35,7 +35,7 @@ from agents.catalog import SystemCatalog  # noqa: E402
 from agents.job_store import JobStore  # noqa: E402
 from agents.models import DiscoverRequest, ProvisionRequest  # noqa: E402
 from agents.onboarding_session import OnboardingSessionStore  # noqa: E402
-from tests.unit._chat_removal import removed_by_the_chat  # noqa: E402
+from tests.unit._chat_removal import removed_by_the_chat, user_confirmed  # noqa: E402
 
 SID = "line-mcp"
 URL = "https://mcp.example.com/mcp"
@@ -333,21 +333,21 @@ def _chat_provision_answer() -> dict:
     when it is not ``provisioning`` (refused at once), else, once its job
     ended (the provision claim released), the next call's: a refusal the job
     found, or how the provision ended."""
-    first = _agent_tools().provision_system(SID)
+    first = user_confirmed(_agent_tools().provision_system, SID)
     if first.get("status") != "provisioning":
         return first
     _wait_for(lambda: not onboard._provision_running(SID))
-    return _agent_tools().provision_system(SID)
+    return user_confirmed(_agent_tools().provision_system, SID)
 
 
 def _chat_provision_to_the_end() -> dict:
     """The chat's provision started and checked until it ended, and its job
     thread done (the session is finalized before the job releases its
     claim)."""
-    started = _agent_tools().provision_system(SID)
+    started = user_confirmed(_agent_tools().provision_system, SID)
     assert started.get("status") == "provisioning", started
     finished = _wait_for(lambda: (lambda r: r if r.get("status") != "provisioning" else None)(
-        _agent_tools().provision_system(SID)))
+        user_confirmed(_agent_tools().provision_system, SID)))
     _wait_for(lambda: not onboard._provision_running(SID))
     return finished
 
@@ -430,8 +430,8 @@ def test_a_second_provision_call_answers_the_running_provision_and_starts_nothin
     _chat_until_resolved()
     release = _block_the_job(world)
     try:
-        first = _agent_tools().provision_system(SID)
-        second = _agent_tools().provision_system(SID)
+        first = user_confirmed(_agent_tools().provision_system, SID)
+        second = user_confirmed(_agent_tools().provision_system, SID)
     finally:
         release()
     assert first["status"] == second["status"] == "provisioning"
@@ -511,16 +511,16 @@ def test_the_finished_answer_carries_what_the_provision_wrote(world):
     finished = _chat_provision_to_the_end()
     assert finished["tool_name"] == "query_line_mcp"
     assert finished["onboarding_id"] == SID
-    again = _agent_tools().provision_system(SID)
+    again = user_confirmed(_agent_tools().provision_system, SID)
     assert again["status"] == "onboarded" and again["tool_name"] == "query_line_mcp"
 
 
 def test_only_the_finished_provision_becomes_a_provision_card(world):
     _chat_until_resolved()
-    started = _agent_tools().provision_system(SID)
+    started = user_confirmed(_agent_tools().provision_system, SID)
     assert onboard.onboard_checkpoint_event("provision_system", started) is None
     finished = _wait_for(lambda: (lambda r: r if r.get("status") != "provisioning" else None)(
-        _agent_tools().provision_system(SID)))
+        user_confirmed(_agent_tools().provision_system, SID)))
     card = onboard.onboard_checkpoint_event("provision_system", finished)
     assert card["data"]["step"] == "provision"
     assert onboard.onboard_checkpoint_event("provision_system", {"error": "x"}) is None
@@ -530,12 +530,12 @@ def test_a_check_waits_for_a_running_provision_to_finish(monkeypatch):
     world = World(monkeypatch, check_wait=JOB_WAIT)
     _chat_until_resolved()
     release = _block_the_job(world)
-    started = _agent_tools().provision_system(SID)
+    started = user_confirmed(_agent_tools().provision_system, SID)
     assert started["status"] == "provisioning"
     assert world.entered.wait(JOB_WAIT)
     threading.Timer(0.3, release).start()
     t0 = time.monotonic()
-    checked = _agent_tools().provision_system(SID)
+    checked = user_confirmed(_agent_tools().provision_system, SID)
     assert checked["status"] == "onboarded", checked     # one check, no answer in between
     assert 0.2 < time.monotonic() - t0 < JOB_WAIT
 
@@ -545,10 +545,10 @@ def test_a_check_on_a_provision_still_running_answers_after_the_wait(monkeypatch
     _chat_until_resolved()
     release = _block_the_job(world)
     try:
-        _agent_tools().provision_system(SID)
+        user_confirmed(_agent_tools().provision_system, SID)
         assert world.entered.wait(JOB_WAIT)
         t0 = time.monotonic()
-        checked = _agent_tools().provision_system(SID)
+        checked = user_confirmed(_agent_tools().provision_system, SID)
         waited = time.monotonic() - t0
     finally:
         release()
@@ -572,12 +572,12 @@ def test_a_removal_during_a_chat_provision_is_refused_like_during_a_wizard_provi
     _chat_until_resolved()
     release = _block_the_job(world)
     try:
-        _agent_tools().provision_system(SID)
+        user_confirmed(_agent_tools().provision_system, SID)
         assert world.entered.wait(JOB_WAIT)
         assert world.catalog.get(SID)["status"] == "onboarded"   # the connection phase ran
         with pytest.raises(onboard.HTTPException) as card:
             asyncio.run(onboard.onboard_reset_system(SID, wait=True, full=True))
-        chat = _agent_tools().reset_system(SID)
+        chat = user_confirmed(_agent_tools().reset_system, SID)
     finally:
         release()
     assert card.value.status_code == 409 and "being provisioned" in card.value.detail
@@ -604,7 +604,7 @@ def test_a_removal_while_the_schema_is_read_again_is_refused(world):
     t.start()
     try:
         assert reading.wait(JOB_WAIT)
-        refused = _agent_tools().reset_system(SID)
+        refused = user_confirmed(_agent_tools().reset_system, SID)
     finally:
         go.set()
         t.join(JOB_WAIT)
@@ -616,7 +616,7 @@ def test_a_removal_while_the_schema_is_read_again_is_refused(world):
 def test_a_chat_provision_is_refused_while_the_wizard_provisions_the_system(world):
     _chat_until_resolved()
     with onboard._provision_in_flight(SID):
-        res = _agent_tools().provision_system(SID)
+        res = user_confirmed(_agent_tools().provision_system, SID)
     assert res.get("reason") == "provisioning", res
     assert world.store.get_session(SID)["status"] == "resolved"
     assert world.job_bodies == []
@@ -625,7 +625,7 @@ def test_a_chat_provision_is_refused_while_the_wizard_provisions_the_system(worl
 def test_a_chat_provision_is_refused_while_the_system_is_being_removed(world):
     _chat_until_resolved()
     onboard._RESET_JOBS[SID] = {"state": "running", "full": True}
-    res = _agent_tools().provision_system(SID)
+    res = user_confirmed(_agent_tools().provision_system, SID)
     assert res.get("reason") == "reset_in_progress", res
     assert world.store.get_session(SID)["status"] == "resolved"
     assert world.discovers == 1 and world.job_bodies == []
@@ -652,7 +652,7 @@ def test_nothing_is_claimed_when_the_source_no_longer_has_the_mapped_fields(worl
 
 def test_a_session_that_is_not_resolved_is_refused(world):
     assert "error" not in oa.discover(SID)
-    res = _agent_tools().provision_system(SID)
+    res = user_confirmed(_agent_tools().provision_system, SID)
     assert res == {"error": "No resolved mappings. Call resolve_identities first."}
     assert world.discovers == 1
 
@@ -679,14 +679,14 @@ def test_a_failed_provision_is_reported_with_its_reason(world):
     assert finished["status"] == "failed"
     assert finished["error"] == onboard._CONNECTION_BUSY_ERROR
     assert world.store.get_session(SID)["status"] == "failed"
-    cleared = _agent_tools().reset_system(SID)
+    cleared = user_confirmed(_agent_tools().reset_system, SID)
     assert cleared.get("status") == "session_cleared", cleared
 
 
 def test_a_provision_the_app_lost_in_a_restart_is_reported_failed(world):
     _chat_until_resolved()
     world.store.claim_provisioning(SID, provision_job_id="gone1234")
-    res = _agent_tools().provision_system(SID)
+    res = user_confirmed(_agent_tools().provision_system, SID)
     assert res["status"] == "failed" and res.get("reason") == "provision_interrupted", res
     assert world.store.get_session(SID)["status"] == "failed"
 
@@ -752,6 +752,6 @@ def test_after_its_card_removed_it_a_chat_onboarding_starts_from_discover(world)
 
 def test_chat_reset_of_a_half_done_chat_onboarding_starts_it_over(world):
     _chat_until_resolved()
-    res = _agent_tools().reset_system(SID)
+    res = user_confirmed(_agent_tools().reset_system, SID)
     assert res.get("status") == "session_cleared", res
     assert "error" not in oa.discover(SID)            # discover can run again

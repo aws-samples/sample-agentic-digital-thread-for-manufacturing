@@ -6416,56 +6416,51 @@ def _wrap_gateway_client_exclude_guidance(client: MCPClient) -> MCPClient:
 # turns (warmup, scheduler, briefings, sync/Quick) never get this wrapper, so
 # their tool-call payloads stay BYTE-IDENTICAL to today (pinned by unit test).
 # The claim is minted FRESH per tool call (a turn can outlive one claim's TTL)
-# and is NEVER logged (R4). Missing secret/env ⇒ attach nothing (fail-soft: the
-# turn proceeds without a claim; an ENFORCING system agent then denies honestly).
+# and is NEVER logged (R4). No key configured, or KMS refusing a signature ⇒
+# attach nothing (the turn proceeds without a claim; an ENFORCING system agent
+# then denies honestly).
 
-# Env var carrying the ARN of the deploy-provisioned signing secret
-# (adt/identity-claim-key — provisioned idempotently by deploy.sh
-# and readable by the runtime role's existing adt* secret grant).
-IDENTITY_CLAIM_SECRET_ARN_ENV = "SYSTEM_IDENTITY_CLAIM_SECRET_ARN"  # nosec B105 - not a credential: field/env/secret NAME, sentinel, or offline test fixture
+# Env var carrying the ARN of the KMS identity-claim signing key
+# (ADTAgentCoreStack IdentityClaimKeyArn, an ECC_NIST_P256 SIGN_VERIFY key;
+# deploy.sh and the workshop bootstrap set it). Only the orchestrator's own
+# runtime role may kms:Sign with it (audit 04/#4). The name is historical.
+IDENTITY_CLAIM_SECRET_ARN_ENV = "SYSTEM_IDENTITY_CLAIM_SECRET_ARN"  # nosec B105 - not a credential: env var NAME
 
-# Process-constant cache of the signing key (successful reads only — a failed
-# read is retried on the next turn rather than poisoning the process).
-_identity_claim_secret: "str | None" = None
-
-
-def reset_identity_claim_secret_cache() -> None:
-    """Clear the cached identity-claim signing secret (tests + key rotation)."""
-    global _identity_claim_secret
-    _identity_claim_secret = None
+# Process-wide signer for the configured key (built once; it holds no key
+# material, only the key id and a lazily created KMS client).
+_identity_claim_signer: "object | None" = None
+_signer_unconfigured_noted = False
 
 
-def _fetch_identity_claim_secret() -> "str | None":
-    """Return the identity-claim signing secret, or None (unset env / read failure).
+def reset_identity_claim_signer_cache() -> None:
+    """Forget the cached signer (tests + key replacement)."""
+    global _identity_claim_signer, _signer_unconfigured_noted
+    _identity_claim_signer = None
+    _signer_unconfigured_noted = False
 
-    Cached for the process lifetime on success (the key is deploy-provisioned and
-    process-constant). The secret VALUE is never logged (R4). Fail-soft: any read
-    failure logs a warning (no value) and returns None — the interactive turn then
-    simply attaches no claim, mirroring the no-fallback discipline of
-    auth/forwarding.py rather than failing the whole turn.
+
+def _fetch_identity_claim_signer():
+    """The ``kms:Sign`` signer for the key the env names, or None.
+
+    None, with ONE warning per process, when the env is unset or does not
+    name a KMS key (a Secrets Manager ARN left by a deploy before the
+    asymmetric key): the turn then attaches no claim. There is no
+    shared-secret fallback. A KMS refusal at signing time is handled per call
+    by ``_attach_identity_claim``.
     """
-    global _identity_claim_secret
-    if _identity_claim_secret:
-        return _identity_claim_secret
-    secret_arn = os.environ.get(IDENTITY_CLAIM_SECRET_ARN_ENV, "").strip()
-    if not secret_arn:
+    global _identity_claim_signer, _signer_unconfigured_noted
+    if _identity_claim_signer is not None:
+        return _identity_claim_signer
+    key_arn = os.environ.get(IDENTITY_CLAIM_SECRET_ARN_ENV, "").strip()
+    if not key_arn.startswith("arn:") or ":kms:" not in key_arn:
+        if not _signer_unconfigured_noted:
+            _signer_unconfigured_noted = True
+            logger.warning("%s names no KMS key; interactive turns attach no identity "
+                           "claim (redeploy to set it)", IDENTITY_CLAIM_SECRET_ARN_ENV)
         return None
-    try:
-        import boto3  # lazy: only interactive turns with the env set reach here
-
-        resp = boto3.client("secretsmanager").get_secret_value(SecretId=secret_arn)
-        secret = resp.get("SecretString") or ""
-    except Exception:
-        logger.warning(
-            "identity-claim signing secret read failed; this interactive turn "
-            "will attach no identity claim",
-            exc_info=True,
-        )
-        return None
-    if not secret:
-        return None
-    _identity_claim_secret = secret
-    return secret
+    from .auth.identity_claim import KmsClaimSigner
+    _identity_claim_signer = KmsClaimSigner(key_arn)
+    return _identity_claim_signer
 
 
 def _wrap_gateway_client_with_identity_claim(client: MCPClient, user_access_token: str) -> MCPClient:
@@ -6494,11 +6489,11 @@ def _wrap_gateway_client_with_identity_claim(client: MCPClient, user_access_toke
             "attaching no identity claim this turn"
         )
         return client
-    secret = _fetch_identity_claim_secret()
-    if not secret:
+    signer = _fetch_identity_claim_signer()
+    if signer is None:
         return client
     sub, groups = identity
-    return _attach_identity_claim(client, sub, groups, secret)
+    return _attach_identity_claim(client, sub, groups, signer)
 
 
 def _wrap_gateway_client_with_delegated_claim(client: MCPClient, delegated_subject: str) -> MCPClient:
@@ -6509,18 +6504,22 @@ def _wrap_gateway_client_with_delegated_claim(client: MCPClient, delegated_subje
     (``delegatedSubject`` payload key). The bearer stays the SERVICE token;
     the claim carries ``(sub, [])`` (a delegated user has no pool groups, so
     a group-restricted system keeps denying — fail closed). Same fail-soft
-    posture as the interactive wrapper: no signing secret ⇒ unwrapped.
+    posture as the interactive wrapper: no signing key ⇒ unwrapped.
     """
     if not (isinstance(delegated_subject, str) and delegated_subject):
         return client
-    secret = _fetch_identity_claim_secret()
-    if not secret:
+    signer = _fetch_identity_claim_signer()
+    if signer is None:
         return client
-    return _attach_identity_claim(client, delegated_subject, [], secret)
+    return _attach_identity_claim(client, delegated_subject, [], signer)
 
 
-def _attach_identity_claim(client: MCPClient, sub: str, groups: list, secret: str) -> MCPClient:
-    """Rebind ``call_tool_async`` to mint a FRESH claim per tool call (the ONE mint loop)."""
+def _attach_identity_claim(client: MCPClient, sub: str, groups: list, signer) -> MCPClient:
+    """Rebind ``call_tool_async`` to mint a FRESH claim per tool call (the ONE mint loop).
+
+    The KMS Sign call runs off the event loop. When KMS refuses it the call
+    goes out WITHOUT a claim (logged, no value): a group-restricted system
+    then denies, every other system answers as for a service turn."""
     from .auth import identity_claim
 
     original_call_tool_async = client.call_tool_async
@@ -6530,9 +6529,14 @@ def _attach_identity_claim(client: MCPClient, sub: str, groups: list, secret: st
     ):
         # Fresh mint per call: a claim is a per-tool-call artifact (≤5 min TTL),
         # and a long multi-delegation turn can outlive a single claim.
-        claim = identity_claim.mint_claim(sub, groups, secret)
         merged = dict(arguments or {})
-        merged[identity_claim.RESERVED_CLAIM_ARG] = claim
+        try:
+            claim = await asyncio.to_thread(identity_claim.mint_claim, sub, groups, signer)
+        except identity_claim.ClaimKeyError as exc:
+            logger.warning("identity-claim signing failed (%s); this call carries no claim", exc)
+            claim = None
+        if claim is not None:
+            merged[identity_claim.RESERVED_CLAIM_ARG] = claim
         return await original_call_tool_async(
             tool_use_id, name, merged, read_timeout_seconds, meta
         )

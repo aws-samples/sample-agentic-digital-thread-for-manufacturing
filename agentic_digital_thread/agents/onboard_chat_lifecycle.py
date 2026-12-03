@@ -277,7 +277,9 @@ def registered_not_onboarded(system_id: str) -> dict:
 def provision_system(system_id: str) -> dict:
     """Provision the system: write its schema, field mappings and identity
     rules to the knowledge graph and start its agent, the same provision as
-    Provision in the Onboard view. Must call resolve_identities first.
+    Provision in the Onboard view. Must call resolve_identities first. For a
+    system that is already onboarded it answers ``confirmation_required``:
+    the user confirms the new provision on the card the chat shows.
 
     For a system this app does not know it changes nothing and answers how a
     new system is added (Connect New System in the Onboard view, then the
@@ -304,6 +306,10 @@ def provision_system(system_id: str) -> dict:
 @tool
 def reset_system(system_id: str) -> dict:
     """Start a system over or remove it, and relay the answer.
+
+    Removing an onboarded system is never done by this call: it answers
+    ``confirmation_required`` and the user confirms or cancels it on the card
+    the chat shows. Tell the user that; nothing you send confirms it.
 
     A system that is not onboarded is never removed here. A chat onboarding of
     it that stopped part-way is started over: only its onboarding session is
@@ -390,7 +396,7 @@ def store_credentials(system_id: str, credentials: str) -> dict:
     # like the secure credential form's 503 (startup_restore).
     from . import startup_restore
     return (startup_restore.refusal(system_id)
-            or store_system_credentials(system_id, credentials))
+            or store_system_credentials(system_id, credentials, from_chat=True))
 
 
 def _refused_store(system_id: str, reason: str, why: str) -> dict:
@@ -444,6 +450,22 @@ def _store_kept_elsewhere(system_id: str, entry: dict, node: dict) -> dict | Non
     return None
 
 
+def _replace_in_form(system_id: str, node: dict, creds: dict) -> dict | None:
+    """The chat's refusal to replace credentials a system already has stored
+    (audit 1202, 03/F8): the model never overwrites them. The chat's hook
+    answers it with the secure credential form for the same field names
+    (``onboard_pending_actions.confirmation_event``), which the user fills in
+    themselves. None for a first store."""
+    if not node.get("secret_arn"):
+        return None
+    from .onboard_pending_actions import CREDENTIAL_FORM_REASON
+    answer = _refused_store(system_id, CREDENTIAL_FORM_REASON, (
+        "already has stored credentials, and the chat does not replace them. The secure "
+        "credential form is shown in the chat: ask the user to enter the new values there."))
+    return {**answer, "connection_type": node.get("connection_type") or "",
+            "fields": sorted(str(k) for k in creds)}
+
+
 def _busy_store(system_id: str, holder: str) -> dict:
     from .connection_lock import PROVISION
     why = ("is being provisioned, so its credentials were not changed. Try again once that "
@@ -484,7 +506,7 @@ def _stored_note(system_id: str, node: dict, same_secret: bool) -> str:
     return " ".join(notes)
 
 
-def store_system_credentials(system_id: str, credentials) -> dict:
+def store_system_credentials(system_id: str, credentials, *, from_chat: bool = False) -> dict:
     """Store a system's credentials: the ONE implementation behind the chat's
     ``store_credentials`` tool and the secure credential form
     (``POST /api/onboard/credentials``), run in the app process under the
@@ -529,11 +551,9 @@ def store_system_credentials(system_id: str, credentials) -> dict:
     from .connection_lock import PROVISION, ConnectionBusyError, connection_lock
     try:
         with connection_lock(system_id, fail_fast_behind=(PROVISION,)):
-            refused = oa._removal_running_refusal(system_id) or oa._removal_failed_refusal(
-                system_id)
-            if refused:
-                return refused
-            return _store_locked(system_id, entry, creds)
+            return (oa._removal_running_refusal(system_id)
+                    or oa._removal_failed_refusal(system_id)
+                    or _store_locked(system_id, entry, creds, from_chat=from_chat))
     except ConnectionBusyError as exc:
         return _busy_store(system_id, exc.holder)
 
@@ -568,7 +588,7 @@ def _publish_pointer(system_id: str, arn: str, node: dict, same_secret: bool) ->
     return None
 
 
-def _store_locked(system_id: str, entry: dict, creds: dict) -> dict:
+def _store_locked(system_id: str, entry: dict, creds: dict, *, from_chat: bool = False) -> dict:
     """:func:`store_system_credentials` under the system's connection lock."""
     from .connection_resolver import invalidate_secret, node_connection_checked
     from .db import GraphQueryError
@@ -581,7 +601,8 @@ def _store_locked(system_id: str, entry: dict, creds: dict) -> dict:
         return _refused_store(system_id, "graph_unavailable", (
             "could not be checked in the knowledge graph, so its credentials were not "
             "changed. Try again in a moment."))
-    refused = _store_kept_elsewhere(system_id, entry, node)
+    refused = (_store_kept_elsewhere(system_id, entry, node)
+               or (_replace_in_form(system_id, node, creds) if from_chat else None))
     if refused is not None:
         return refused
     try:
@@ -628,7 +649,7 @@ def in_app_tools(tools) -> list:
 
 # ── provision ───────────────────────────────────────────────────────────────
 
-def provision_for_chat(system_id: str) -> dict:
+def provision_for_chat(system_id: str, *, confirmed: bool = False) -> dict:
     """The chat's provision. An id this app's catalog does not hold is
     answered first, whatever session the id may have: nothing here can
     provision it, so the answer is how a new system is added
@@ -656,7 +677,20 @@ def provision_for_chat(system_id: str) -> dict:
     checked = _check_on_the_chat_job(system_id, session)
     if checked is not None:
         return checked
+    if not confirmed and _already_onboarded(system_id):
+        # Provisioning an onboarded system again rewrites its graph data and
+        # restarts its agent: it waits for the user's own Confirm on the
+        # chat's card (audit 1202, 03/F8).
+        from .onboard_pending_actions import REPROVISION, needs_confirmation
+        return needs_confirmation(REPROVISION, system_id)
     return _start(system_id, session)
+
+
+def _already_onboarded(system_id: str) -> bool:
+    """Whether the app's catalog holds ``system_id`` as onboarded."""
+    from . import onboard as ob
+    entry = ob.catalog.lookup(system_id) or {}
+    return entry.get("status") == "onboarded"
 
 
 # The chat's provisions started in this process, by system id: the job id,

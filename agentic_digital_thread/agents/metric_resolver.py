@@ -35,6 +35,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
 from . import athena_tools, connection_types, duckdb_tools, rederive, sitewise_read
+from . import system_access as _system_access
 from . import metric_binding as mb
 from . import metric_measure_rule as mmr
 from . import metric_predicate as mp
@@ -275,6 +276,24 @@ class UnresolvedPredicateError(CoverageGapError):
 UNRESOLVED_PREDICATE_STATUS = "unresolved_predicate"
 
 
+class RestrictedSystemError(CoverageGapError):
+    """The system that answers this concept requires a group the caller does
+    not hold (``SYSTEM_REQUIRED_GROUP``, enforced in the app by
+    ``system_access``; audit 1202, 02/A3). Shown like a coverage gap: the
+    card has no data for this caller, and no value from that system is
+    computed."""
+
+
+def require_system_access(system_id: str, concept: str = "") -> None:
+    """Raise :class:`RestrictedSystemError` unless the bound caller may read
+    ``system_id`` (``system_access.permits``; a service caller never reads a
+    restricted system)."""
+    if not _system_access.permits(system_id):
+        raise RestrictedSystemError(
+            f"system {system_id!r} is restricted to a group this caller does not hold",
+            concept=concept or None)
+
+
 class AmbiguousBindingError(CoverageGapError):
     """ADR-0076 D3: a concept bound to 2+ columns on one system with no steward
     choice (``AuthorityRule.field``). Scalar path → the ``ambiguous_binding``
@@ -477,6 +496,7 @@ def _resolve_authority(concept: str, authority: AuthorityResolver | None) -> Aut
     resolver = authority or get_authority_resolver()
     system_id = resolver.authoritative_system(concept)
     if system_id:
+        require_system_access(system_id, concept)
         return AuthoritySource(system_id=system_id, source="authority_rule")
     rows = neptune_query(
         "MATCH (f:Field)-[:MAPS_TO]->(c:Concept {id: $concept}) "
@@ -485,6 +505,7 @@ def _resolve_authority(concept: str, authority: AuthorityResolver | None) -> Aut
     )
     ids = _served_system_ids(rows)
     if len(ids) == 1:
+        require_system_access(ids[0], concept)
         return AuthoritySource(system_id=ids[0], source="single_system_map")
     if not ids:
         # Nothing maps the concept at all — a pure coverage gap (onboarding
@@ -670,6 +691,7 @@ def _resolve_measure_target(metric: DirectMetric,
         system_id, table = _one_pin_pair(
             _measure_pin_pairs(measure), measure, metric.concept,
             "onboarded (system, table)", lambda p: f"{p[0]}.{p[1]}")
+        require_system_access(system_id, metric.concept)
         return (AuthoritySource(system_id=system_id, source=BASIS_MEASURE_PINS),
                 _measure_pin_mapping(table))
     try:
@@ -2365,10 +2387,11 @@ def _resolve_metric_payload(body: ResolveMetricRequest) -> dict:
     return payload
 
 
-@router.post("/resolve")
+@router.post("/resolve", dependencies=[Depends(_system_access.bind_caller)])
 async def resolve_metric_route(body: ResolveMetricRequest) -> dict:
     """Resolve a metric to a value via the shared resolver core (thin wrapper,
-    offloaded — EVENT-LOOP OFFLOAD PATTERN)."""
+    offloaded — EVENT-LOOP OFFLOAD PATTERN). A system the caller may not
+    read is never queried (``system_access``, bound by the dependency)."""
     return await offload_resolver(_resolve_metric_payload, body)
 
 
@@ -2780,7 +2803,7 @@ def _grouped_row_cells(r) -> list:
     return [r.dimension_value, r.value]
 
 
-@router.post("/resolve-by-dimension")
+@router.post("/resolve-by-dimension", dependencies=[Depends(_system_access.bind_caller)])
 async def resolve_metric_by_dimension_route(body: ResolveMetricByDimensionRequest) -> dict:
     """Resolve a direct metric GROUP BY a dimension concept → the row-shaped bar
     payload (S5.3 §6.3). Boundary errors return a friendly row-shaped error dict
@@ -2851,7 +2874,7 @@ def _cached_resolve_heatmap_payload(body: ResolveHeatmapRequest) -> dict:
     return dashboard.dashboard_read_cached(key, _resolve_heatmap_payload, body)
 
 
-@router.post("/resolve-heatmap")
+@router.post("/resolve-heatmap", dependencies=[Depends(_system_access.bind_caller)])
 async def resolve_heatmap_route(body: ResolveHeatmapRequest) -> dict:
     """Resolve a direct metric over two dimension concepts → the heatmap envelope
     (S5.3 §6.3). Boundary errors return a friendly heatmap error dict (HTTP 200)

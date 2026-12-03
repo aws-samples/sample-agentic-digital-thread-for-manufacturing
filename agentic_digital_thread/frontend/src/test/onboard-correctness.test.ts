@@ -306,7 +306,10 @@ describe('reset-all correctness', () => {
 });
 
 describe('OpenAPI attachment correctness', () => {
-  it('surfaces an actionable upload error and does not start onboarding chat', async () => {
+  // Security audit 1202 (02/A5, 03/F2): POST /api/upload/spec stored specs
+  // nobody read and is removed. An attached spec now reaches the agent the
+  // same way as any other attachment: its text, in the chat message.
+  it('sends the spec text to the onboarding chat and never calls /api/upload/spec', async () => {
     closeModal();
     resetToWelcome();
     let attachmentInput: HTMLInputElement | null = null;
@@ -315,40 +318,32 @@ describe('OpenAPI attachment correctness', () => {
     ) {
       attachmentInput = this;
     });
-    const fetchMock = vi.fn(async () => new Response(null, { status: 422 }));
+    const fetchMock = vi.fn((_url: string, _init?: RequestInit) => new Promise<Response>(() => {}));
     vi.stubGlobal('fetch', fetchMock);
 
     obAttachFile();
     expect(attachmentInput).not.toBeNull();
     const input = attachmentInput as unknown as HTMLInputElement;
+    const spec = JSON.stringify({
+      openapi: '3.0.0',
+      info: { title: 'Machine API', version: '1' },
+      servers: [{ url: 'https://machines.example.com/api' }],
+    });
     const file = {
       name: 'machine-api.json',
-      size: 128,
-      text: vi.fn().mockResolvedValue(
-        JSON.stringify({ openapi: '3.0.0', info: { title: 'Machine API', version: '1' } }),
-      ),
+      size: spec.length,
+      text: vi.fn().mockResolvedValue(spec),
     } as unknown as File;
     Object.defineProperty(input, 'files', { configurable: true, value: [file] });
 
     await input.onchange?.call(input, { target: input } as unknown as Event);
 
-    expect(fetchMock).toHaveBeenCalledOnce();
-    expect(fetchMock).toHaveBeenCalledWith(
-      '/api/upload/spec',
-      expect.objectContaining({ method: 'POST' }),
-    );
+    expect(fetchMock.mock.calls.map(([url]) => url)).not.toContain('/api/upload/spec');
     const entries = flowStore.get().entries;
-    expect(entries).toEqual([
-      expect.objectContaining({ kind: 'file', name: 'machine-api.json' }),
-      expect.objectContaining({
-        kind: 'error',
-        text: expect.stringMatching(
-          /OpenAPI upload failed for "machine-api\.json" \(HTTP 422\).*try again/i,
-        ),
-      }),
-    ]);
-    expect(entries.some((entry) => entry.kind === 'user' || entry.kind === 'stream')).toBe(
-      false,
-    );
+    expect(entries[0]).toEqual(expect.objectContaining({ kind: 'file', name: 'machine-api.json' }));
+    const user = entries.find((entry) => entry.kind === 'user') as { text: string } | undefined;
+    expect(user?.text).toContain('OpenAPI spec: machine-api.json');
+    expect(user?.text).toContain('https://machines.example.com/api');
+    expect(entries.some((entry) => entry.kind === 'error')).toBe(false);
   });
 });

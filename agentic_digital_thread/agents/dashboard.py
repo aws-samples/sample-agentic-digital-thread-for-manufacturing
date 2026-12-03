@@ -10,9 +10,10 @@ import threading
 import time
 from collections import OrderedDict
 from typing import Annotated
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from .catalog import catalog
+from . import system_access
 from . import metric_resolver as mr
 from . import metric_multisite
 from . import mqtt_subscriber
@@ -565,8 +566,12 @@ def _matches_plant(system: dict, plant: str) -> bool:
 
 
 def _onboarded_for_plant(plant: str = 'all') -> list[dict]:
-    """Onboarded systems honoring the ``plant`` query-filter convention."""
-    return [s for s in catalog.get_onboarded() if _matches_plant(s, plant)]
+    """Onboarded systems honoring the ``plant`` query-filter convention, and
+    only those the bound caller may read (``system_access``: a system whose
+    runtime requires a group the caller does not hold is left out; with no
+    caller bound, every restricted system is)."""
+    return system_access.filter_systems(
+        [s for s in catalog.get_onboarded() if _matches_plant(s, plant)])
 
 
 # Canonical pin shape lives in ``metric_resolver.PinnedAuthority`` (fix-pass:
@@ -796,6 +801,12 @@ def dashboard_read_cached(key: tuple, compute, *args, ttl_seconds: float | None 
     ttl = _panel_read_ttl_seconds() if ttl_seconds is None else ttl_seconds
     if ttl <= 0:
         return compute(*args)
+    # A read computed for a member of a restricted system's group must never
+    # be served to anyone else (audit 1202, 02/A3). The scope is () when the
+    # caller reads no restricted system, so keys are unchanged then.
+    scope = system_access.cache_scope()
+    if scope:
+        key = (key, ("system-access", scope))
     entry = _read_cache_hit(key, ttl)
     if entry is not None:
         return entry["value"]
@@ -914,7 +925,7 @@ def _cached_sections_payload(plant: str, system_id: str | None = None,
         key, _sections_payload, plant, system_id, table)
 
 
-@router.get("/dashboard/sections")
+@router.get("/dashboard/sections", dependencies=[Depends(system_access.bind_caller)])
 async def dashboard_sections(
     plant: Annotated[str, Query(max_length=128)] = 'all',
     system_id: Annotated[str | None, Query(max_length=128)] = None,
@@ -926,7 +937,9 @@ async def dashboard_sections(
     unmapped targets return HTTP 200 with an empty list and never query a
     sibling system/table. Per-section source failures remain honest error
     envelopes. Sync graph/source reads stay off the event loop and identical
-    requests share the bounded, no-error-caching read cache.
+    requests share the bounded, no-error-caching read cache. Only systems the
+    caller may read are rendered (``system_access``, bound by the route
+    dependency).
     """
     return await mr.offload_resolver(
         _cached_sections_payload, plant, system_id, table)
@@ -962,7 +975,7 @@ def _cached_active_issues_payload(plant: str) -> dict:
         ("active-issues", plant), _active_issues_payload, plant)
 
 
-@router.get("/dashboard/active-issues")
+@router.get("/dashboard/active-issues", dependencies=[Depends(system_access.bind_caller)])
 async def dashboard_active_issues(plant: str = 'all'):
     """Lazy, mapping-driven cross-entity active-issues list (S5.3 §6.2).
 
@@ -976,7 +989,9 @@ async def dashboard_active_issues(plant: str = 'all'):
 
     EVENT-LOOP OFFLOAD: the composer runs sync per-source queries — offloaded.
     SHARED READ: identical concurrent/repeat requests collapse to one
-    composition via the bounded panel-read cache (errors are never cached)."""
+    composition via the bounded panel-read cache (errors are never cached).
+    Only systems the caller may read contribute (``system_access``, bound
+    by the route dependency)."""
     return await mr.offload_resolver(_cached_active_issues_payload, plant)
 
 
@@ -1041,7 +1056,7 @@ def _line_state_payload(plant: str) -> dict:
     }
 
 
-@router.get("/dashboard/line-state")
+@router.get("/dashboard/line-state", dependencies=[Depends(system_access.bind_caller)])
 async def dashboard_line_state(plant: str = 'all'):
     """Aggregate the CURRENT machine-state across ALL onboarded systems that map
     the ``machine-state`` concept — the Line State panel's cross-site view.
@@ -1079,28 +1094,45 @@ async def dashboard_line_state(plant: str = 'all'):
 
     EVENT-LOOP OFFLOAD + TTL CACHE: the sweep runs in a worker thread via
     ``line_state_cached`` (~20s TTL, single-flight) so the panel/drill/reloads
-    share ONE sweep per window instead of stampeding the resolver."""
+    share ONE sweep per window instead of stampeding the resolver. Only
+    systems the caller may read contribute (``system_access``, bound by the
+    route dependency)."""
     return await mr.offload_resolver(
         line_state_cached, ("line-state", plant), _line_state_payload, plant)
 
 
+def _card_broker_queue():
+    """S3.2/FLAG (d): subscribe to / drain the card broker when EITHER the
+    corrections loop (RESOLVER_REDERIVE) OR the live-data drivers (CARD_LIVE)
+    are on. Both publish the SAME event:card_update through card_events, so
+    one drain serves both. Flag-off on BOTH ⇒ None, no card_update is ever
+    emitted, and the SSE byte-stream is byte-identical to today (hard
+    invariant)."""
+    if (os.environ.get('RESOLVER_REDERIVE', '').strip()
+            or os.environ.get('CARD_LIVE', '').strip()):
+        return card_events.subscribe()
+    return None
+
+
+def _feed_permitted_for(request) -> bool:
+    """Whether ``request``'s caller may see the live MQTT events
+    (``system_access.feed_permitted``). Only this answer is bound to the
+    caller: the stream's dashboard snapshots run with no caller bound, so
+    they are the shared, service-built dashboard with no restricted system
+    (audit 1202, 02/A3)."""
+    with system_access.caller(request):
+        return system_access.feed_permitted()
+
+
 @router.get("/dashboard/stream")
-async def dashboard_stream(plant: str = 'all'):
-    """SSE endpoint — streams dashboard snapshots and live MQTT events."""
+async def dashboard_stream(plant: str = 'all', request: Request = None):
+    """SSE endpoint — streams dashboard snapshots and live MQTT events.
+    Snapshots are service-built (``_feed_permitted_for`` explains the feed)."""
+    mqtt_ok = _feed_permitted_for(request)
+
     def generator():
         q = mqtt_subscriber.subscribe()
-        # S3.2/FLAG (d): subscribe to / drain the card broker when EITHER the
-        # corrections loop (RESOLVER_REDERIVE) OR the live-data drivers (CARD_LIVE)
-        # are on. Both publish the SAME event:card_update through card_events, so
-        # one drain serves both. Flag-off on BOTH ⇒ cq stays None, no card_update
-        # is ever emitted, and the SSE byte-stream is byte-identical to today
-        # (hard invariant).
-        cq = (
-            card_events.subscribe()
-            if (os.environ.get('RESOLVER_REDERIVE', '').strip()
-                or os.environ.get('CARD_LIVE', '').strip())
-            else None
-        )
+        cq = _card_broker_queue()
         try:
             yield f"event: dashboard\ndata: {json.dumps(fetch_dashboard_data(plant=plant))}\n\n"
             last_dashboard = time.time()
@@ -1116,7 +1148,8 @@ async def dashboard_stream(plant: str = 'all'):
                     last_stats = now
                 try:
                     entry = q.get(timeout=1)
-                    yield f"event: mqtt\ndata: {json.dumps(entry)}\n\n"
+                    if mqtt_ok:
+                        yield f"event: mqtt\ndata: {json.dumps(entry)}\n\n"
                 except queue.Empty:
                     pass
                 # Non-blocking drain of the corrections broker (flag-gated).
@@ -1170,12 +1203,20 @@ async def iot_stats():
 
 
 @router.get("/iot/topics")
-async def iot_topics():
-    """Return hierarchical MQTT topic tree with message counts."""
+async def iot_topics(request: Request = None):
+    """Return hierarchical MQTT topic tree with message counts (empty when
+    the caller may not read the feed's system, ``system_access``)."""
+    with system_access.caller(request):
+        if not system_access.feed_permitted():
+            return {}
     return mqtt_subscriber.get_topic_tree()
 
 
 @router.get("/iot/recent")
-async def iot_recent(limit: int = 20):
-    """Return recent MQTT messages for the live feed."""
+async def iot_recent(limit: int = 20, request: Request = None):
+    """Return recent MQTT messages for the live feed (none when the caller
+    may not read the feed's system, ``system_access``)."""
+    with system_access.caller(request):
+        if not system_access.feed_permitted():
+            return {"messages": []}
     return {"messages": mqtt_subscriber.get_recent_messages(limit=limit)}

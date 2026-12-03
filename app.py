@@ -384,6 +384,36 @@ if external_oidc_cfg:
              if external_oidc_cfg.oidc_only else ""))
 
 # ---------------------------------------------------------------------------
+# Local (password) sign-in on the ADT app under --oidc-only (audit 01/F4).
+#
+# oidc_only removes the local Cognito directory from the hosted UI, but the
+# app's own POST /api/auth/login and the adt-app-client's USER_PASSWORD_AUTH
+# flow still took a local password, including the shared ADT Admin user's.
+# With oidc_only on, local sign-in is OFF unless the deployer keeps it with
+# -c allow_local_login=true (deploy.sh --allow-local-login on; sticky in SSM
+# /adt/allow-local-login), which the CLI eval and smoke lanes need (ADR-0072).
+# Off: no ADT demo user in the adt-app pool, no USER_PASSWORD_AUTH on
+# adt-app-client, and AUTH_LOCAL_LOGIN_DISABLED=true on the app task (the app
+# answers 403 on /api/auth/login). Without oidc_only nothing changes.
+# ---------------------------------------------------------------------------
+allow_local_login = resolve_sticky_bool(
+    app.node.try_get_context("allow_local_login"),
+    "/adt/allow-local-login",
+    region=region,
+    default=False,
+)
+# Local login is redundant only when the external provider is reachable, which
+# needs the edge clients (edge auth on). With edge auth off, oidc_only has no
+# hosted UI to point at, so turning local login off would lock everyone out.
+local_login_enabled = (
+    not (edge_auth_enabled and external_oidc_cfg and external_oidc_cfg.oidc_only)
+    or allow_local_login
+)
+if not local_login_enabled:
+    print("[sticky] local password sign-in on the ADT app is OFF (oidc_only without "
+          "allow_local_login): no ADT demo user, /api/auth/login refused")
+
+# ---------------------------------------------------------------------------
 # Delegated user tokens on the Quick gateway (ADR-0079) — opt-in, sticky.
 #
 # The dedicated Quick gateway (adt-quick-gw, --quick-api) accepts delegated
@@ -500,7 +530,10 @@ agentcore = AgentCoreStack(app, "ADTAgentCoreStack", env=env,
                            external_oidc=external_oidc_cfg,
                            # ADR-0079: delegated user tokens on adt-quick-gw
                            # (None ⇒ Cognito service auth, template unchanged).
-                           quick_oidc=quick_oidc_cfg)
+                           quick_oidc=quick_oidc_cfg,
+                           # Audit 01/F4: off only under oidc_only without
+                           # allow_local_login (see above).
+                           local_login_enabled=local_login_enabled)
 # ADTAgentCoreStack now owns the adt-app user pool + the ADT demo-user custom
 # resource (relocated from ADTComputeStack to break the gateway<->pool cycle —
 # F1 / ADR-0033). That custom resource reads the `adt-demo-password` secret

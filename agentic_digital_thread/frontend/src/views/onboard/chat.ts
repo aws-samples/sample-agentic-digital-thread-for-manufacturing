@@ -12,7 +12,7 @@
  *   credential_request events dispatch flow-store actions.
  * - obApplyMutations() updates the checkpoint's STRUCTURED content (and the
  *   shared stepContext.data), never the DOM. */
-import { ApiError, authFetch, requestJson } from '../../api/client';
+import { ApiError, requestJson } from '../../api/client';
 import { postSse } from '../../api/sse';
 import { fetchPrompts } from '../../chat/prompt-queries';
 import type {
@@ -21,10 +21,11 @@ import type {
 } from '../../api/types/onboard';
 import { obGuardStart } from './flow';
 import {
+  type ActionConfirmationCard,
+  appendActionConfirmation,
   appendChatCheckpoint,
   appendCheckpointBubble,
   appendCredentialForm,
-  appendError,
   appendFile,
   appendStream,
   appendToolPill,
@@ -36,6 +37,7 @@ import {
   removeEntry,
   resetStream,
   setChips,
+  setActionConfirmationStatus,
   setCredentialFormStatus,
   setProgress,
   setStreamError,
@@ -44,7 +46,7 @@ import {
   updateCheckpointBubble,
   updateEntry,
 } from './flow-store';
-import { buildCredentialsBody, buildSpecUploadBody, detectOpenApiSpec } from './payloads';
+import { buildCredentialsBody, detectOpenApiSpec } from './payloads';
 import { ob, type ObStepContext } from './state';
 import { setConnectNewOpen } from './catalog-store';
 import {
@@ -165,48 +167,13 @@ export function obAttachFile(): void {
 
     appendFile(file.name, sizeFmt);
 
-    // Detect and handle OpenAPI spec (JSON or YAML)
-    const { isSpec, specContent } = detectOpenApiSpec(text);
-    if (isSpec) {
-      try {
-        // Upload may return 204/empty on success, so use the checked raw
-        // compatibility transport rather than forcing JSON parsing.
-        const resp = await authFetch('/api/upload/spec', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(buildSpecUploadBody(file.name, specContent)),
-        });
-        if (!resp) throw new ApiError(401, '/api/upload/spec', 'Authentication required');
-        const responseText = (await resp.text()).trim();
-        let responseBody: Record<string, unknown> | null = null;
-        if (responseText) {
-          try {
-            responseBody = JSON.parse(responseText) as Record<string, unknown>;
-          } catch {
-            // Empty/plain-text success is a valid upload response contract.
-          }
-        }
-        if (!resp.ok || responseBody?.error) {
-          const detail = String(
-            responseBody?.detail ||
-              responseBody?.error ||
-              responseBody?.message ||
-              responseText ||
-              resp.statusText ||
-              `HTTP ${resp.status}`,
-          );
-          throw new ApiError(resp.status, '/api/upload/spec', detail);
-        }
-      } catch (e) {
-        const detail = e instanceof Error ? ` (${e.message})` : '';
-        appendError(
-          `OpenAPI upload failed for "${file.name}"${detail}. Check the file and try again.`,
-        );
-        return;
-      }
-      // Tell the agent about the spec only after the upload is confirmed.
+    // An OpenAPI spec (JSON or YAML) goes to the agent as text, like any
+    // other attachment, with a hint to use it for a REST API system. The old
+    // POST /api/upload/spec kept the spec in server memory where nothing
+    // read it, so the agent never saw it (security audit 1202, 02/A5).
+    if (detectOpenApiSpec(text).isSpec) {
       _obSendAttachmentMessage(
-        `I uploaded an OpenAPI spec: ${file.name}. Use it to discover and onboard this REST API system.`,
+        `I attached an OpenAPI spec: ${file.name} (${sizeFmt}). Use it to discover and onboard this REST API system. Contents:\n\`\`\`\n${text.slice(0, 2000)}\n\`\`\``,
       );
     } else {
       _obSendAttachmentMessage(
@@ -252,6 +219,55 @@ export async function obSubmitCredentials(
   } catch (error) {
     setCredentialFormStatus(entryId, 'idle', 'Failed: ' + (error as Error).message);
   }
+}
+
+// ── Confirmation card (confirmation SSE event) ──────────────────────────────
+
+interface ActionAnswer {
+  status?: string;
+  /** The line for the user, written by the confirm route. */
+  message?: string;
+  result?: { status?: string; message?: string; error?: string };
+}
+
+/** What the confirmed action answered, as one line for the card. The tool
+ * result's own `message` is written for the model, so it is never shown. */
+function actionResultText(answer: ActionAnswer): string {
+  const result = answer.result || {};
+  return answer.message || result.error || `Done (${result.status || answer.status || 'ok'}).`;
+}
+
+/** The user's Confirm on a chat confirmation card: the server runs the
+ * action once, only for the user it was recorded for. */
+export async function obConfirmAction(entryId: number, actionId: string): Promise<void> {
+  setActionConfirmationStatus(entryId, 'working');
+  try {
+    const answer = await requestJson<ActionAnswer>(
+      `/api/onboard/actions/${encodeURIComponent(actionId)}/confirm`,
+      { method: 'POST' },
+    );
+    const failed = Boolean(answer.result?.error);
+    setActionConfirmationStatus(entryId, failed ? 'failed' : 'confirmed', actionResultText(answer));
+  } catch (error) {
+    setActionConfirmationStatus(entryId, 'failed', errorDetail(error));
+  }
+}
+
+/** The user's Cancel on a chat confirmation card. */
+export async function obCancelAction(entryId: number, actionId: string): Promise<void> {
+  setActionConfirmationStatus(entryId, 'working');
+  try {
+    await requestJson(`/api/onboard/actions/${encodeURIComponent(actionId)}/cancel`, {
+      method: 'POST',
+    });
+    setActionConfirmationStatus(entryId, 'cancelled', 'Cancelled. Nothing was changed.');
+  } catch (error) {
+    setActionConfirmationStatus(entryId, 'failed', errorDetail(error));
+  }
+}
+
+function errorDetail(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 // ── Persona suggestion chips (ONE store, BOTH hosts) ─────────────────────────
@@ -508,6 +524,8 @@ export async function obStreamChat(
           sink.setMd(streamText);
         } else if (eventType === 'done') {
           if (onDone) onDone(streamText, data.mutations, data.action);
+        } else if (eventType === 'confirmation') {
+          appendActionConfirmation(data as ActionConfirmationCard);
         } else if (eventType === 'credential_request') {
           appendCredentialForm(
             (data.fields as { name: string; type?: string }[]) || [],

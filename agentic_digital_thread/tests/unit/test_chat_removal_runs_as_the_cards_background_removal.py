@@ -27,7 +27,7 @@ import pytest
 
 import agents.onboard as onboard
 import agents.onboard_agent as oa
-from tests.unit._chat_removal import wait_for_chat_removals
+from tests.unit._chat_removal import wait_for_chat_removals, user_confirmed
 from tests.unit.test_chat_removal_is_the_app_removal import (  # noqa: F401 - fixtures
     CONN_ARN, SID, _NODES, _fresh, _onboarded_user_pg, _system_nodes, cascade, cat, no_dns,
     secrets, session_store, sm)
@@ -100,7 +100,7 @@ def test_the_chat_answers_at_once_and_the_removal_runs_on(cat, sm, session_store
     _onboarded_user_pg(cat)
     entered, release = _blocked_cleanup(cascade, monkeypatch)
     try:
-        started = _answer_within(lambda: oa.reset_system(SID), AT_ONCE)
+        started = _answer_within(lambda: user_confirmed(oa.reset_system, SID), AT_ONCE)
         assert entered.wait(JOB_WAIT)
         assert started.get("status") == "removing", started
         session_store.delete_session.assert_not_called()      # the job deletes it, at its end
@@ -109,7 +109,7 @@ def test_the_chat_answers_at_once_and_the_removal_runs_on(cat, sm, session_store
         release.set()
     _removal_finished()
     _assert_removed_completely(cat, sm, session_store, cascade)
-    done = oa.reset_system(SID)
+    done = user_confirmed(oa.reset_system, SID)
     assert done.get("status") == "reset", done
     assert done.get("removed") is True and done.get("own_secret_deletion_scheduled") is True
     assert cascade.cleanup.call_count == 1
@@ -127,7 +127,7 @@ def test_the_removal_completes_after_the_chat_turn_is_cancelled(cat, sm, session
     turn: dict = {}
 
     async def _chat_turn():
-        answers.append(await asyncio.to_thread(oa.reset_system, SID))
+        answers.append(await asyncio.to_thread(user_confirmed, oa.reset_system, SID))
         await asyncio.sleep(3600)                               # the model's next step
 
     def _run_turn():
@@ -165,10 +165,10 @@ def test_a_runtime_delete_longer_than_a_request_may_wait_still_finishes(
         return {"runtimes_awaited": [f"adt_{sid}"], "targets_awaited": [sid],
                 "wait_timed_out": deadline < RUNTIME_DELETE_SECONDS}
     monkeypatch.setattr(onboard, "_reset_cleanup_agentcore_sync", _cleanup)
-    oa.reset_system(SID)
+    user_confirmed(oa.reset_system, SID)
     _removal_finished()
     _assert_removed_completely(cat, sm, session_store, cascade)
-    assert oa.reset_system(SID).get("status") == "reset"
+    assert user_confirmed(oa.reset_system, SID).get("status") == "reset"
 
 
 # ── a check reports; it never starts a second removal ──────────────────────
@@ -186,9 +186,9 @@ def test_a_check_while_it_runs_answers_progress_and_starts_nothing(cat, sm, sess
         return await real_steps(*a, **kw)
     monkeypatch.setattr(onboard, "_run_reset_steps", _counted)
     try:
-        first = _answer_within(lambda: oa.reset_system(SID), AT_ONCE)
+        first = _answer_within(lambda: user_confirmed(oa.reset_system, SID), AT_ONCE)
         assert entered.wait(JOB_WAIT)
-        second = _answer_within(lambda: oa.reset_system(SID), AT_ONCE)
+        second = _answer_within(lambda: user_confirmed(oa.reset_system, SID), AT_ONCE)
     finally:
         release.set()
     assert first.get("status") == "removing", first
@@ -205,10 +205,10 @@ def test_a_check_waits_for_a_removal_about_to_finish(cat, sm, session_store, cas
     _onboarded_user_pg(cat)
     entered, release = _blocked_cleanup(cascade, monkeypatch)
     try:
-        oa.reset_system(SID)
+        user_confirmed(oa.reset_system, SID)
         assert entered.wait(JOB_WAIT)
         threading.Timer(0.3, release.set).start()
-        checked = _answer_within(lambda: oa.reset_system(SID), JOB_WAIT)
+        checked = _answer_within(lambda: user_confirmed(oa.reset_system, SID), JOB_WAIT)
     finally:
         release.set()
     assert checked.get("status") == "reset", checked     # one check, the finished answer
@@ -219,7 +219,7 @@ def test_the_answer_tells_the_model_it_takes_a_few_minutes_and_to_check_back(
     _onboarded_user_pg(cat)
     entered, release = _blocked_cleanup(cascade, monkeypatch)
     try:
-        started = _answer_within(lambda: oa.reset_system(SID), AT_ONCE)
+        started = _answer_within(lambda: user_confirmed(oa.reset_system, SID), AT_ONCE)
     finally:
         release.set()
     text = started.get("message", "")
@@ -232,15 +232,15 @@ def test_a_removal_that_did_not_finish_is_reported_then_finished_on_request(
         cat, sm, session_store, cascade, graph_node_goes):
     _onboarded_user_pg(cat)
     cascade.fail = True
-    oa.reset_system(SID)
+    user_confirmed(oa.reset_system, SID)
     _removal_finished()
-    reported = oa.reset_system(SID)
+    reported = user_confirmed(oa.reset_system, SID)
     assert reported.get("reason") == "removal_incomplete", reported
     assert "did not finish" in reported["error"] and "reset_system again" in reported["error"]
     assert cascade.cleanup.call_count == 1, "the check started a second removal"
     cascade.fail = False
-    again = oa.reset_system(SID)
+    again = user_confirmed(oa.reset_system, SID)
     assert again.get("status") == "removing", again
     _removal_finished()
-    assert oa.reset_system(SID).get("status") == "reset"
+    assert user_confirmed(oa.reset_system, SID).get("status") == "reset"
     assert cat.get(SID) is None and session_store.delete_session.call_count == 1

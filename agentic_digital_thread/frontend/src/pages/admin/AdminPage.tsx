@@ -25,6 +25,7 @@ import { useBranding } from '../../contexts/BrandingContext';
 import { useTheme } from '../../hooks/useTheme';
 import { useI18n } from '../../lib/i18n';
 import { AgentsFleet } from '../../shared/agents';
+import { safeHref } from '../../lib/safe-url';
 import { ThreadPanel } from '../../shared/thread';
 import { push as pushToast } from '../../shared/ui/toast-store';
 import { adminBootstrapQueryOptions, mintI3xLinkMutationOptions } from './admin-queries';
@@ -180,8 +181,11 @@ export default function AdminPage() {
     e.preventDefault();
     try {
       const result = await mintLinkMutation.mutateAsync(which);
-      if (result.status === 'ok' && result.href) {
-        window.open(result.href, '_blank', 'noopener');
+      const href = result.status === 'ok' ? safeHref(result.href) : undefined;
+      if (href) {
+        window.open(href, '_blank', 'noopener,noreferrer');
+      } else if (result.status === 'ok' && result.href) {
+        pushToast('error', 'Could not open i3X explorer: the link is not an http(s) URL', { urgent: true });
       } else {
         pushToast('error', 'Could not open i3X explorer: ' + (result.message || 'unknown error'), {
           urgent: true,
@@ -199,6 +203,13 @@ export default function AdminPage() {
   const i3xBuilt = links?.i3x_explorer === true;
   const showI3xHighbyte = i3xBuilt && !!(links?.highbyte && links.highbyte_i3x_token);
   const showI3xSitewise = i3xBuilt && !!(links?.sitewise_i3x_url && links.sitewise_i3x_token);
+  // Quick-link URLs come from deploy configuration (SSM, env). Only http(s)
+  // values become links; anything else (a javascript: value, a typo) hides
+  // the link rather than rendering a clickable script URL.
+  const highbyteHref = links?.highbyte ? safeHref(links.highbyte + '/ui/#/') : undefined;
+  const erpDashboardHref = safeHref(links?.erp_dashboard);
+  const quickDesktopHref = safeHref(links?.quick_desktop);
+  const consoleStartHref = safeHref(links?.console_start);
 
   const panelCls = (id: AdminTabId) => 'tab-panel' + (activeTab === id ? ' active' : '');
   const btnCls = (id: AdminTabId) => (activeTab === id ? 'active' : undefined);
@@ -370,22 +381,22 @@ export default function AdminPage() {
           </button>
           <a
             id="link-highbyte"
-            href={links?.highbyte ? links.highbyte + '/ui/#/' : '#'}
+            href={highbyteHref || '#'}
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
             className="quick-link"
-            style={{ display: links?.highbyte ? undefined : 'none' }}
+            style={{ display: highbyteHref ? undefined : 'none' }}
           >
             <QuickLinkIcon />
             HighByte
           </a>
           <a
             id="link-erp-dashboard"
-            href={links?.erp_dashboard || '#'}
+            href={erpDashboardHref || '#'}
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
             className="quick-link"
-            style={{ display: links?.erp_dashboard ? undefined : 'none' }}
+            style={{ display: erpDashboardHref ? undefined : 'none' }}
           >
             <QuickLinkIcon />
             ERP Dashboard
@@ -394,11 +405,11 @@ export default function AdminPage() {
               /adt/quick-desktop-url is configured in this environment */}
           <a
             id="link-quick-desktop"
-            href={links?.quick_desktop || '#'}
+            href={quickDesktopHref || '#'}
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
             className="quick-link"
-            style={{ display: links?.quick_desktop ? undefined : 'none' }}
+            style={{ display: quickDesktopHref ? undefined : 'none' }}
             title="AWS Quick Desktop Kiosk (browser via DCV)"
           >
             <QuickLinkIcon />
@@ -408,11 +419,11 @@ export default function AdminPage() {
               until configured so it never renders as a dead '#' link */}
           <a
             id="link-console-start"
-            href={links?.console_start || '#'}
+            href={consoleStartHref || '#'}
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
             className="quick-link"
-            style={{ display: links?.console_start ? undefined : 'none' }}
+            style={{ display: consoleStartHref ? undefined : 'none' }}
             title="AWS Identity Center Portal — Bedrock & SiteWise console access"
           >
             <QuickLinkIcon />
@@ -422,7 +433,7 @@ export default function AdminPage() {
             id="link-i3x-highbyte"
             href="#"
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
             className="quick-link"
             style={{ display: showI3xHighbyte ? undefined : 'none' }}
             onClick={(e) => void mintI3xLink(e, 'highbyte')}
@@ -434,7 +445,7 @@ export default function AdminPage() {
             id="link-i3x-sitewise"
             href="#"
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
             className="quick-link"
             style={{ display: showI3xSitewise ? undefined : 'none' }}
             onClick={(e) => void mintI3xLink(e, 'sitewise')}

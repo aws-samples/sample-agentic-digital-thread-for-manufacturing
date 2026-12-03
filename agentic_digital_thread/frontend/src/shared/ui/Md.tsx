@@ -88,13 +88,23 @@ function MdAnchor({ node: _node, href, title, children, ...rest }: AnchorProps) 
     // contract — rest carries the renderer's typed anchor props; href itself
     // is passed explicitly and sanitized by react-markdown's urlTransform.
     // nosemgrep
-    <a href={href} title={title} {...rest /* nosemgrep */}>
+    <a href={href} title={title} {...rest /* nosemgrep */} rel="noopener noreferrer">
       {children}
     </a>
   );
 }
 
-const BLOCK_COMPONENTS: Components = { a: MdAnchor };
+/** `img` override: a markdown image renders as its alt text, never as an
+ * <img>. The text comes from the model or from stored records, so a real
+ * image would make the viewer's browser request any URL the text names, with
+ * data in the query string (security audit 1202, finding 05/#1). No shipped
+ * feature puts images in answers (charts render in their own sandboxed
+ * frame). Same treatment as the investigation trace. */
+function MdImage({ alt }: { alt?: string }) {
+  return <span>{typeof alt === 'string' ? alt : ''}</span>;
+}
+
+const BLOCK_COMPONENTS: Components = { a: MdAnchor, img: MdImage };
 
 const CITE_LINK_START_RE = /\[\d+\]\((?:<#cite-|#cite-)/g;
 const COMPLETE_CITE_LINK_RE =

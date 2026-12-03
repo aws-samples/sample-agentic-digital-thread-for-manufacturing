@@ -480,3 +480,109 @@ describe('i3X explorer link failures (app toast, never alert)', () => {
     expect((document.getElementById('link-i3x-highbyte') as HTMLElement).style.display).toBe('none');
   });
 });
+
+// Security audit 1202 (05 hardening): quick-link URLs come from deploy
+// configuration (SSM, env). They are still passed through the http(s)
+// allowlist so a javascript: value can never become a clickable href, and
+// every new-tab link drops the Referer.
+describe('admin quick links only render http(s) URLs', () => {
+  const QUICK_LINK_IDS = [
+    'link-highbyte',
+    'link-erp-dashboard',
+    'link-quick-desktop',
+    'link-console-start',
+    'link-i3x-highbyte',
+    'link-i3x-sitewise',
+  ];
+
+  async function renderWithLinks(links: Record<string, unknown>) {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/admin/quick-links') return response(links);
+      if (url in RESPONSES) return response(RESPONSES[url]);
+      throw new Error(`unexpected URL: ${url}`);
+    }));
+    await renderAdmin();
+    await vi.waitFor(() => expect(document.getElementById('link-console-start')).toBeTruthy());
+  }
+
+  it('hides every quick link whose configured URL is not http(s)', async () => {
+    await renderWithLinks({
+      highbyte: 'javascript:alert(1)//',
+      erp_dashboard: 'javascript:alert(2)',
+      quick_desktop: 'data:text/html,<script>alert(3)</script>',
+      console_start: 'JaVaScRiPt:alert(4)',
+    });
+    // Give the quick-links query time to resolve before asserting absence.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    for (const id of ['link-highbyte', 'link-erp-dashboard', 'link-quick-desktop', 'link-console-start']) {
+      const link = document.getElementById(id) as HTMLAnchorElement;
+      expect(link.style.display, id).toBe('none');
+      expect(link.getAttribute('href') ?? '', id).not.toMatch(/^\s*(javascript|data):/i);
+    }
+  });
+
+  it('keeps configured https links and sets rel="noopener noreferrer" on every quick link', async () => {
+    await renderWithLinks({
+      highbyte: 'https://highbyte.example.com',
+      erp_dashboard: 'https://erp.example.com/',
+      quick_desktop: 'https://kiosk.example.com/login',
+      console_start: 'https://portal.example.com/start',
+    });
+    await vi.waitFor(() =>
+      expect((document.getElementById('link-console-start') as HTMLElement).style.display).not.toBe('none'),
+    );
+    expect(document.getElementById('link-highbyte')!.getAttribute('href')).toBe('https://highbyte.example.com/ui/#/');
+    expect(document.getElementById('link-erp-dashboard')!.getAttribute('href')).toBe('https://erp.example.com/');
+    expect(document.getElementById('link-quick-desktop')!.getAttribute('href')).toBe('https://kiosk.example.com/login');
+    expect(document.getElementById('link-console-start')!.getAttribute('href')).toBe('https://portal.example.com/start');
+    for (const id of QUICK_LINK_IDS) {
+      const link = document.getElementById(id) as HTMLAnchorElement;
+      expect(link.getAttribute('rel'), id).toBe('noopener noreferrer');
+    }
+  });
+
+  it('does not open a minted i3X link whose href is not http(s)', async () => {
+    vi.spyOn(window, 'open').mockImplementation(() => null);
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/admin/quick-links') {
+        return response({ highbyte: 'https://highbyte.example.com', highbyte_i3x_token: 'configured', i3x_explorer: true });
+      }
+      if (url === '/api/admin/i3x-explorer-link/highbyte') {
+        return response({ status: 'ok', href: 'javascript:alert(1)' });
+      }
+      if (url in RESPONSES) return response(RESPONSES[url]);
+      throw new Error(`unexpected URL: ${url}`);
+    }));
+    await renderAdmin();
+    await vi.waitFor(() =>
+      expect((document.getElementById('link-i3x-highbyte') as HTMLElement).style.display).not.toBe('none'),
+    );
+    await click(document.getElementById('link-i3x-highbyte')!);
+    await vi.waitFor(() => expect(toastStore.get().toasts.length).toBe(1));
+    expect(window.open).not.toHaveBeenCalled();
+    clearToasts();
+  });
+
+  it('opens a minted https i3X link with noopener and noreferrer', async () => {
+    vi.spyOn(window, 'open').mockImplementation(() => null);
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/admin/quick-links') {
+        return response({ highbyte: 'https://highbyte.example.com', highbyte_i3x_token: 'configured', i3x_explorer: true });
+      }
+      if (url === '/api/admin/i3x-explorer-link/highbyte') {
+        return response({ status: 'ok', href: 'https://explorer.example.com/#token=abc' });
+      }
+      if (url in RESPONSES) return response(RESPONSES[url]);
+      throw new Error(`unexpected URL: ${url}`);
+    }));
+    await renderAdmin();
+    await vi.waitFor(() =>
+      expect((document.getElementById('link-i3x-highbyte') as HTMLElement).style.display).not.toBe('none'),
+    );
+    await click(document.getElementById('link-i3x-highbyte')!);
+    await vi.waitFor(() => expect(window.open).toHaveBeenCalledOnce());
+    expect(window.open).toHaveBeenCalledWith('https://explorer.example.com/#token=abc', '_blank', 'noopener,noreferrer');
+  });
+});

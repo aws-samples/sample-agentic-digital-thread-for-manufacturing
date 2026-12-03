@@ -160,10 +160,69 @@ def test_the_quick_api_stays_regional(api_assembly):
 def test_the_api_resource_policy_admits_only_this_accounts_principals(api_assembly):
     template = _template(api_assembly, _API_STACK)
     (api,) = _resources_of_type(template, "AWS::ApiGateway::RestApi").values()
-    (statement,) = api["Properties"]["Policy"]["Statement"]
-    assert statement["Effect"] == "Allow" and statement["Principal"] == "*"
-    assert statement["Condition"] == {
-        "StringEquals": {"aws:PrincipalAccount": {"Ref": "AWS::AccountId"}}}
+    allow, deny = api["Properties"]["Policy"]["Statement"]
+    this_account = {"aws:PrincipalAccount": {"Ref": "AWS::AccountId"}}
+    assert allow["Effect"] == "Allow" and allow["Principal"] == "*"
+    assert allow["Condition"] == {"StringEquals": this_account}
+    # An explicit Deny for every other account, so a later edit to the Allow
+    # cannot reopen cross-account calls (audit 01/F1, 04/#1).
+    assert deny["Effect"] == "Deny" and deny["Principal"] == "*"
+    assert deny["Action"] == "execute-api:Invoke" and deny["Resource"] == "execute-api:/*"
+    assert deny["Condition"] == {"StringNotEquals": this_account}
+
+
+#: Condition keys that bound an Allow on ``Principal: "*"`` to a caller set.
+_PRINCIPAL_BOUNDING_KEYS = {"aws:PrincipalAccount", "aws:PrincipalOrgID",
+                            "aws:PrincipalArn", "aws:SourceVpce", "aws:SourceVpc"}
+
+
+def _unbounded_wildcard_allows(policy: dict) -> list[dict]:
+    """Allow statements on ``Principal: "*"`` (or ``{"AWS": "*"}``) whose
+    condition names none of the principal-bounding keys."""
+    found = []
+    for statement in policy.get("Statement", []):
+        principal = statement.get("Principal")
+        wildcard = principal == "*" or (isinstance(principal, dict)
+                                        and principal.get("AWS") in ("*", ["*"]))
+        if statement.get("Effect") != "Allow" or not wildcard:
+            continue
+        keys = {key for operator in (statement.get("Condition") or {}).values()
+                for key in operator}
+        if not keys & _PRINCIPAL_BOUNDING_KEYS:
+            found.append(statement)
+    return found
+
+
+@pytest.mark.parametrize("assembly_name", ["api_assembly"])
+def test_no_rest_api_allows_an_unconditioned_wildcard_principal(assembly_name, request):
+    """With AWS_IAM methods, an Allow on Principal "*" without a principal
+    condition lets every AWS account in (audit 01/F1). Checked on every REST
+    API in the assembly, not only by statement position."""
+    assembly = request.getfixturevalue(assembly_name)
+    checked = 0
+    for stack in _stack_names(assembly):
+        for logical_id, api in _resources_of_type(
+                _template(assembly, stack), "AWS::ApiGateway::RestApi").items():
+            policy = api["Properties"].get("Policy")
+            if policy:
+                checked += 1
+                assert _unbounded_wildcard_allows(policy) == [], f"{stack}/{logical_id}"
+    assert checked, "expected the Quick REST API's resource policy"
+
+
+def test_the_unconditioned_wildcard_check_catches_the_audited_policy():
+    """The check above fails on the policy the audit found."""
+    audited = {"Statement": [{"Effect": "Allow", "Principal": "*",
+                              "Action": "execute-api:Invoke", "Resource": "execute-api:/*"}]}
+    assert _unbounded_wildcard_allows(audited) == audited["Statement"]
+
+
+def test_the_stage_throttles_every_method(api_assembly):
+    template = _template(api_assembly, _API_STACK)
+    (stage,) = _resources_of_type(template, "AWS::ApiGateway::Stage").values()
+    (setting,) = stage["Properties"]["MethodSettings"]
+    assert (setting["ResourcePath"], setting["HttpMethod"]) == ("/*", "*")
+    assert 0 < setting["ThrottlingRateLimit"] <= setting["ThrottlingBurstLimit"] <= 100
 
 
 def test_every_api_method_requires_aws_iam(api_assembly):
@@ -380,7 +439,8 @@ def test_quick_client_is_accepted_only_by_the_quick_gateway(assembly_name, reque
     onboarding_clients = json.dumps(
         onboarding["AuthorizerConfiguration"]["CustomJWTAuthorizer"]["AllowedClients"])
     assert quick not in onboarding_clients
-    assert service in onboarding_clients
+    # Nor the app's service client (audit 04/#2): only person sign-in tokens.
+    assert service not in onboarding_clients
 
 
 def test_the_client_behind_the_connector_secret_cannot_reach_system_targets(
@@ -538,7 +598,7 @@ def test_the_stage_serves_a_deployment_made_after_the_token_moved(api_assembly):
     existing stage keeps serving it unless a new deployment replaces it."""
     api = _template(api_assembly, _API_STACK)
     (deployment_id,) = _resources_of_type(api, "AWS::ApiGateway::Deployment")
-    assert deployment_id.startswith("QuickDeploymentV8")
+    assert deployment_id.startswith("QuickDeploymentV9")
     (stage,) = _resources_of_type(api, "AWS::ApiGateway::Stage").values()
     assert stage["Properties"]["DeploymentId"] == {"Ref": deployment_id}
 

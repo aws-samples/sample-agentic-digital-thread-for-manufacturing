@@ -255,19 +255,11 @@ def create_edge_oauth_client(
     external_idp: Optional[cognito.UserPoolIdentityProviderOidc] = None,
     oidc_only: bool = False,
 ) -> cognito.UserPoolClient:
-    """Create the code-grant client at the caller-supplied historical scope.
-
-    Placeholder URLs avoid a client → SAR → distribution → client cycle; the
-    callback-updater custom resource replaces them after distribution creation.
-    When ``external_idp`` is given the client lists it alongside the local
-    Cognito directory (the hosted UI then shows both sign-in choices) and
-    depends on it, because Cognito rejects a client that names a provider
-    that does not exist yet. With ``oidc_only`` the external provider is the
-    client's ONLY provider: Cognito then skips the hosted-UI chooser and
-    ``/oauth2/authorize`` redirects straight to it, so no local-password form
-    is reachable on this surface. ``oidc_only`` without a provider is a
-    programming error (it would produce a client nobody can sign in to).
-    """
+    """The code-grant client. Placeholder URLs avoid a client → SAR →
+    distribution → client cycle (the callback updater replaces them). An
+    ``external_idp`` is listed next to the local directory, or alone with
+    ``oidc_only`` (the hosted UI then redirects straight to it; needs a
+    provider). The client depends on the provider, which must exist first."""
     if oidc_only and external_idp is None:
         raise ValueError(
             f"{construct_id}: oidc_only requires an external identity provider."
@@ -296,6 +288,7 @@ def create_edge_oauth_client(
         ),
         supported_identity_providers=providers,
         auth_flows=cognito.AuthFlow(user_srp=True),
+        prevent_user_existence_errors=True,  # audit 04/#8: no user oracle
         refresh_token_validity=EDGE_REFRESH_TOKEN_VALIDITY,
         access_token_validity=EDGE_ACCESS_TOKEN_VALIDITY,
         id_token_validity=EDGE_ID_TOKEN_VALIDITY,
@@ -305,10 +298,16 @@ def create_edge_oauth_client(
     return client
 
 
-def edge_http_headers(*, allow_websockets: bool) -> str:
-    """Return the historical report-only SPA security-header JSON."""
+def edge_http_headers(*, allow_websockets: bool, report_only_csp: bool = True) -> str:
+    """Return the security-header JSON the sign-in edge functions add.
+
+    ``report_only_csp=False`` for the ADT app: every app behaviour already
+    gets an ENFORCING policy from its response headers policy
+    (stacks/_app_security_headers.py, audit 1202), so a second, report-only
+    copy only adds noise. The ERP dashboard and HighByte UI keep the
+    report-only policy."""
     websocket = "wss: " if allow_websockets else ""
-    return json.dumps({
+    csp = {
         "Content-Security-Policy-Report-Only": (
             "default-src 'self'; "
             "img-src 'self' data:; "
@@ -317,6 +316,9 @@ def edge_http_headers(*, allow_websockets: bool) -> str:
             "style-src 'self' 'unsafe-inline'; "
             f"connect-src 'self' {websocket}https://*.amazonaws.com https://*.amazoncognito.com"
         ),
+    } if report_only_csp else {}
+    return json.dumps({
+        **csp,
         "Strict-Transport-Security": "max-age=31536000; includeSubdomains; preload",
         "Referrer-Policy": "same-origin",
         "X-Content-Type-Options": "nosniff",
@@ -376,13 +378,19 @@ def deploy_edge_auth(
 
 
 def edge_behavior_parts(
-    *, origin, versions: EdgeVersions, origin_request_policy
+    *, origin, versions: EdgeVersions, origin_request_policy,
+    response_headers_policy: cloudfront.IResponseHeadersPolicy | None = None,
 ) -> tuple[dict, cloudfront.BehaviorOptions, dict]:
-    """Build common options, guarded default, and the three auth endpoints."""
-    common = _common_options(origin, origin_request_policy)
+    """Build common options, guarded default, and the three auth endpoints.
+
+    ``response_headers_policy`` (the ADT app, stacks/_app_security_headers.py)
+    rides every one of them, and the returned common options; without it the
+    behaviors are as before (the ERP dashboard and HighByte UI)."""
+    common = _common_options(origin, origin_request_policy, response_headers_policy)
     vreq = cloudfront.LambdaEdgeEventType.VIEWER_REQUEST
     default = guarded_behavior(
-        origin=origin, versions=versions, origin_request_policy=origin_request_policy
+        origin=origin, versions=versions, origin_request_policy=origin_request_policy,
+        response_headers_policy=response_headers_policy,
     )
     auth_paths = {
         "/parseauth": _auth_behavior(common, vreq, versions.parse_auth),
@@ -494,23 +502,27 @@ def bare_auth_callback_rule(http_headers: str, priority: int = 4) -> _W.RuleProp
     )
 
 
-def _common_options(origin, origin_request_policy) -> dict:
-    return dict(
+def _common_options(origin, origin_request_policy, response_headers_policy=None) -> dict:
+    options = dict(
         origin=origin,
         viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
         cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
         origin_request_policy=origin_request_policy,
         allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL,
     )
+    if response_headers_policy is not None:
+        options["response_headers_policy"] = response_headers_policy
+    return options
 
 
 def guarded_behavior(
-    *, origin, versions: EdgeVersions, origin_request_policy
+    *, origin, versions: EdgeVersions, origin_request_policy,
+    response_headers_policy: cloudfront.IResponseHeadersPolicy | None = None,
 ) -> cloudfront.BehaviorOptions:
     """A behavior behind CheckAuth (viewer request) + HttpHeaders (viewer
     response): the default behavior's shape, for any origin."""
     return cloudfront.BehaviorOptions(
-        **_common_options(origin, origin_request_policy),
+        **_common_options(origin, origin_request_policy, response_headers_policy),
         edge_lambdas=[
             cloudfront.EdgeLambda(
                 event_type=cloudfront.LambdaEdgeEventType.VIEWER_REQUEST,
@@ -591,6 +603,50 @@ def managed_rule(
     )
 
 
+#: Web ACL rule (and metric) name for the per-IP rate limit on /api/auth/*.
+AUTH_RATE_LIMIT_RULE_NAME = "AdtAuthRateLimit"
+#: Requests per client IP per evaluation window on /api/auth/* before WAF
+#: blocks that IP for the rest of the window. A page load calls
+#: /api/auth/me once and a sign-in one /api/auth/login, so people stay far
+#: below it; a password-guessing loop does not.
+AUTH_RATE_LIMIT = 100
+#: The rate limit's evaluation window, in seconds (the WAF default).
+AUTH_RATE_LIMIT_WINDOW_SECONDS = 300
+#: URI prefix the rate limit counts (the app's auth routes, agents/auth/routes.py).
+AUTH_RATE_LIMIT_PATH_PREFIX = "/api/auth/"
+
+
+def auth_rate_limit_rule(priority: int = 5) -> _W.RuleProperty:
+    """Block a client IP that sends more than AUTH_RATE_LIMIT requests to
+    /api/auth/* in AUTH_RATE_LIMIT_WINDOW_SECONDS (audit 04/#8): the app's
+    own per-email login throttle is the only other limit on that path. The
+    path is lowercased and URL-decoded before the prefix match."""
+    return _W.RuleProperty(
+        name=AUTH_RATE_LIMIT_RULE_NAME,
+        priority=priority,
+        action=_W.RuleActionProperty(block={}),
+        statement=_st(rate_based_statement=_W.RateBasedStatementProperty(
+            aggregate_key_type="IP",
+            limit=AUTH_RATE_LIMIT,
+            evaluation_window_sec=AUTH_RATE_LIMIT_WINDOW_SECONDS,
+            scope_down_statement=_st(byte_match_statement=_W.ByteMatchStatementProperty(
+                field_to_match=_W.FieldToMatchProperty(uri_path={}),
+                positional_constraint="STARTS_WITH",
+                search_string=AUTH_RATE_LIMIT_PATH_PREFIX,
+                text_transformations=[
+                    _W.TextTransformationProperty(priority=0, type="URL_DECODE"),
+                    _W.TextTransformationProperty(priority=1, type="LOWERCASE"),
+                ],
+            )),
+        )),
+        visibility_config=_W.VisibilityConfigProperty(
+            cloud_watch_metrics_enabled=True,
+            metric_name=AUTH_RATE_LIMIT_RULE_NAME,
+            sampled_requests_enabled=True,
+        ),
+    )
+
+
 def create_standard_web_acl(
     scope: Construct,
     *,
@@ -599,6 +655,7 @@ def create_standard_web_acl(
     body_inspection_limit: str | None = None,
     count_common_rules: Iterable[str] = (),
     bare_callback_redirect_headers: str | None = None,
+    auth_rate_limit: bool = False,
 ) -> wafv2.CfnWebACL:
     """Create the shared three-rule CLOUDFRONT web ACL with optional ADT tuning.
 
@@ -606,11 +663,10 @@ def create_standard_web_acl(
     counts ``SizeRestrictions_BODY`` because that managed rule retains a fixed
     8-KB limit; all XSS/LFI/RFI and other common rules remain active.
 
-    ``bare_callback_redirect_headers`` (distributions with Authorization@Edge:
-    the same HttpHeaders JSON given to :func:`deploy_edge_auth`) adds
-    :func:`bare_auth_callback_rule` after the managed groups, at priority 4.
-    Without it the ACL is the three managed rules, byte-identical to before.
-    """
+    ``bare_callback_redirect_headers`` (Authorization@Edge distributions: the
+    HttpHeaders JSON given to :func:`deploy_edge_auth`) adds
+    :func:`bare_auth_callback_rule` at priority 4, ``auth_rate_limit`` (the
+    ADT app) :func:`auth_rate_limit_rule` at 5."""
     association_config = _association_config(body_inspection_limit)
     common_overrides = [
         wafv2.CfnWebACL.RuleActionOverrideProperty(
@@ -637,6 +693,7 @@ def create_standard_web_acl(
             managed_rule("AWSManagedRulesAmazonIpReputationList", 3, "IpReputation"),
             *([bare_auth_callback_rule(bare_callback_redirect_headers)]
               if bare_callback_redirect_headers else []),
+            *([auth_rate_limit_rule()] if auth_rate_limit else []),
         ],
     )
 
@@ -672,6 +729,7 @@ def _client_change_triggers(client: cognito.IUserPoolClient) -> dict:
         "ClientIdTokenValidity": cfn.id_token_validity,
         "ClientRefreshTokenValidity": cfn.refresh_token_validity,
         "ClientIdentityProviders": cfn.supported_identity_providers or [],
+        "ClientPreventUserExistenceErrors": cfn.prevent_user_existence_errors or "LEGACY",
     }
 
 

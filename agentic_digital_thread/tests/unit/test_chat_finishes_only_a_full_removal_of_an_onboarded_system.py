@@ -40,7 +40,7 @@ os.environ.setdefault("POSTGRES_PASSWORD", "test-only-not-a-real-password")  # n
 import agents.connection_resolver as cr  # noqa: E402
 import agents.onboard as onboard  # noqa: E402
 import agents.onboard_agent as oa  # noqa: E402
-from tests.unit._chat_removal import removed_by_the_chat  # noqa: E402
+from tests.unit._chat_removal import removed_by_the_chat, user_confirmed  # noqa: E402
 from agents.catalog import REMOVAL_FAILED, REMOVAL_MODE  # noqa: E402
 from tests.unit.test_chat_reset_keeps_a_registration_edited_before_onboarding import (  # noqa: E402
     _edited_pg)
@@ -157,7 +157,7 @@ def _onboarded(cat, graph, sid):
 
 def _chat(sid):
     import agents.onboard_chat_lifecycle as lifecycle
-    return lifecycle.reset_system(sid)
+    return user_confirmed(lifecycle.reset_system, sid)
 
 
 def _handed_to_remove_again(res, sid):
@@ -200,7 +200,7 @@ def test_a_registration_marked_by_a_failed_reset_all_is_handed_to_its_card(
 def test_the_onboarding_tool_hands_it_to_the_card_too(cat, secrets, sm, graph, removals, sessions):
     sid, _arn = _edited_pg(graph)
     _failed_reset_all(removals, full=False, at="agentcore")
-    res = oa.reset_system(sid)
+    res = user_confirmed(oa.reset_system, sid)
     _handed_to_remove_again(res, sid)
     _kept(cat, secrets, sm, graph, removals, sid, deleted_before=[], mode="default")
 
@@ -224,7 +224,7 @@ def test_the_onboarding_runtime_hands_it_to_the_card(cat, secrets, sm, graph, re
     _failed_reset_all(removals, full=False, at="agentcore")
     sessions.put(sid, "mapped")
     monkeypatch.setenv("SYSTEM_ID", "onboarding")
-    res = oa.reset_system(sid)
+    res = user_confirmed(oa.reset_system, sid)
     assert res.get("reason") == "remove_in_app" and "Remove again" in res["error"], res
     assert sessions.status(sid) == "mapped"
     assert cat.get(sid) is not None and CONN_ARN in secrets and sm.deleted == []

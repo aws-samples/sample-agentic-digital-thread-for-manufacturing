@@ -15,7 +15,7 @@
  * Do NOT feed its output into innerHTML/dangerouslySetInnerHTML — no such
  * sink exists in src/ anymore. */
 import DOMPurify from 'dompurify';
-import { Marked, marked, type Token, type Tokens } from 'marked';
+import { Marked, type Token, type Tokens } from 'marked';
 
 import { escapeHtml as escHtml } from '../lib/esc';
 import { utcStampsToTimeHtml } from '../lib/answer-times';
@@ -45,8 +45,16 @@ function markNoTimes(token: Token): void {
 
 /** A marked instance for the Word export: text tokens outside code and link
  * text show UTC answer times in the viewer's zone as `<time datetime title>`,
- * the same values the page shows (lib/answer-times.ts). Separate from the
- * shared `marked` so every other caller renders exactly as before. */
+ * the same values the page shows (lib/answer-times.ts). Separate from
+ * plainMarked so the window.mdToSafeHtml probe keeps UTC text as written. */
+/** A markdown image renders as its escaped alt text, as it does on screen
+ * (shared/ui/Md.tsx). Opening the exported file must not make Word or a
+ * browser request a URL the model or a stored record chose (security audit
+ * 1202, finding 05/#1). */
+function imageAsAltText(token: Tokens.Image): string {
+  return escapeText(token.text);
+}
+
 const exportMarked = new Marked({
   walkTokens(token) {
     if (token.type === 'link' || token.type === 'image') markNoTimes(token);
@@ -58,8 +66,26 @@ const exportMarked = new Marked({
       const html = escapeText(token.text);
       return (token as NoTimes).adtNoTimes ? html : utcStampsToTimeHtml(html);
     },
+    image: imageAsAltText,
   },
 });
+
+/** Default marked rendering (no local times), with images as alt text. */
+const plainMarked = new Marked({ renderer: { image: imageAsAltText } });
+
+/** Sanitizer settings for every mdToSafeHtml payload. Raw HTML in the
+ * markdown passes through marked, so DOMPurify also removes every element
+ * and attribute that makes a viewer fetch something on open: images, media,
+ * SVG and MathML, inline styles (CSS url()), and the legacy background
+ * attribute. Links keep http(s), mailto and in-document (#) targets only. */
+export const EXPORT_SANITIZE_CONFIG = {
+  FORBID_TAGS: ['img', 'image', 'picture', 'source', 'video', 'audio', 'track', 'svg', 'math', 'link', 'style', 'input', 'form'],
+  FORBID_ATTR: ['style', 'src', 'srcset', 'background', 'poster', 'xlink:href', 'action', 'formaction'],
+  // DOMPurify checks every non-URI attribute value (datetime, class) against
+  // this pattern too, so values with no scheme must pass. Of the schemes,
+  // only http(s) and mailto are kept.
+  ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto):|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$))/i,
+};
 
 /** Render text as sanitized markdown; fall back to escaped plain text if the
  * markdown parser throws (the missing-vendor degradation path). With
@@ -68,10 +94,10 @@ const exportMarked = new Marked({
 export function mdToSafeHtml(text: unknown, opts?: { localTimes?: boolean }): string {
   const s = text == null ? '' : String(text);
   try {
-    const html = (opts?.localTimes ? exportMarked : marked).parse(s) as string;
-    return DOMPurify.sanitize(html);
+    const html = (opts?.localTimes ? exportMarked : plainMarked).parse(s) as string;
+    return DOMPurify.sanitize(html, EXPORT_SANITIZE_CONFIG);
   } catch {
-    return DOMPurify.sanitize(escHtml(s));
+    return DOMPurify.sanitize(escHtml(s), EXPORT_SANITIZE_CONFIG);
   }
 }
 

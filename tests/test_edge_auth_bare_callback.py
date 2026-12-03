@@ -41,6 +41,7 @@ import pytest
 from aws_cdk.assertions import Template
 
 from stacks._edge_auth import (
+    AUTH_RATE_LIMIT_RULE_NAME,
     BARE_AUTH_REDIRECT_RULE_NAME,
     EDGE_AUTH_PATHS,
     create_standard_web_acl,
@@ -300,9 +301,11 @@ def _sar_http_headers(template: dict) -> dict:
 @pytest.mark.parametrize("stack", [COMPUTE, ERP, HIGHBYTE])
 def test_edge_auth_distributions_redirect_bare_callbacks(edge_on, stack, rule):
     rules = _web_acl_rules(edge_on[stack])
+    # The ADT app's ACL also rate-limits /api/auth/* (audit 04/#8).
+    rate_limit = [(AUTH_RATE_LIMIT_RULE_NAME, 5)] if stack == COMPUTE else []
     assert [(r["Name"], r["Priority"]) for r in rules] == [
         (MANAGED[0], 1), (MANAGED[1], 2), (MANAGED[2], 3),
-        (BARE_AUTH_REDIRECT_RULE_NAME, 4),
+        (BARE_AUTH_REDIRECT_RULE_NAME, 4), *rate_limit,
     ]
     redirect = rules[3]
     assert redirect["Statement"] == rule["Statement"]
@@ -329,7 +332,7 @@ def test_auth_path_behaviors_keep_sar_on_viewer_request(edge_on, stack):
 
 def test_edge_off_app_acl_has_no_redirect_rule(edge_off):
     rules = _web_acl_rules(edge_off[COMPUTE])
-    assert [r["Name"] for r in rules] == MANAGED
+    assert [r["Name"] for r in rules] == [*MANAGED, AUTH_RATE_LIMIT_RULE_NAME]
 
 
 # ---------------------------------------------------------------------------

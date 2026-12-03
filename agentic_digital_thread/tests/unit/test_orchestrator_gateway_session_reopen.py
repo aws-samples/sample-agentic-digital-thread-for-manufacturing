@@ -112,8 +112,9 @@ def build(monkeypatch, gateway):
     # These tests reopen more than once per test; the reopen cooldown is pinned
     # in test_orchestrator_gateway_session_restart.py.
     monkeypatch.setattr(orch, "_GATEWAY_SESSION_RESTART_COOLDOWN_S", 0.0)
-    monkeypatch.setattr(orch, "_fetch_identity_claim_secret",
-                        lambda: "test-only-claim-signing-key-0123456789")  # nosec B105
+    from tests.unit._claim_keys import LocalSigner
+    signer = LocalSigner()
+    monkeypatch.setattr(orch, "_fetch_identity_claim_signer", lambda: signer)
     config = SimpleNamespace(agentcore_gateway_url=URL, aws_region="us-east-1")
 
     def _build(user_access_token=None, session_id=""):

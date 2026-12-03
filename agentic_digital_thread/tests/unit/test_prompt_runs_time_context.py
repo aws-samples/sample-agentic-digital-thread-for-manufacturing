@@ -67,6 +67,15 @@ def seen(monkeypatch):
 
 def _client() -> TestClient:
     app = FastAPI()
+
+    @app.middleware("http")
+    async def _admin_caller(request, call_next):
+        # Running a prompt needs its owner or an admin (audit 1202, 02/A2);
+        # these tests are about the time line, so the caller is an admin.
+        request.state.user = type("U", (), {"user_id": "sub-admin"})()
+        request.state.is_admin = True
+        return await call_next(request)
+
     app.include_router(prompts.router)
     return TestClient(app)
 

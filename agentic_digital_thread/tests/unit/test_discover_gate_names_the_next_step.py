@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from tests.unit._chat_removal import user_confirmed  # noqa: E402
 import agents.connection_resolver as cr
 import agents.onboard as onboard
 import agents.onboard_agent as oa
@@ -339,7 +340,7 @@ def test_where_discover_advises_reset_both_resets_start_it_over(
     res = _refusal(sessions, status, age_s)
     assert _recommends_reset(res["error"]) and "clears only its onboarding session" in \
         res["error"], res
-    cleared = oa.reset_system(SID)
+    cleared = user_confirmed(oa.reset_system, SID)
     assert cleared.get("status") == "session_cleared", cleared
     assert cleared.get("previous_status") == status
     assert SID not in sessions.items
@@ -349,7 +350,7 @@ def test_where_discover_advises_reset_both_resets_start_it_over(
 
 def test_the_runtime_reset_clears_a_stale_discovering_session(runtime_process, sessions, nodes):
     sessions.put("discovering", STALE)
-    res = oa.reset_system(SID)
+    res = user_confirmed(oa.reset_system, SID)
     assert res.get("status") == "session_cleared", res
     assert res.get("previous_status") == "discovering"
     assert runtime_process.get(SID)["status"] == "registered"
@@ -358,7 +359,7 @@ def test_the_runtime_reset_clears_a_stale_discovering_session(runtime_process, s
 def test_the_runtime_reset_leaves_a_recent_discovering_session_alone(
         runtime_process, sessions, nodes):
     sessions.put("discovering", 5)
-    res = oa.reset_system(SID)
+    res = user_confirmed(oa.reset_system, SID)
     assert res.get("reason") == "discovering", res
     assert "Try again shortly" in res["error"], res
     assert sessions.items[SID]["status"] == "discovering"
@@ -368,7 +369,7 @@ def test_the_runtime_reset_still_leaves_a_provisioning_session_alone(
         runtime_process, sessions, nodes):
     """The runtime cannot tell whether the app's provision of it runs."""
     sessions.put("provisioning")
-    res = oa.reset_system(SID)
+    res = user_confirmed(oa.reset_system, SID)
     assert res.get("reason") == "provisioning", res
     assert sessions.items[SID]["status"] == "provisioning"
 
@@ -404,7 +405,7 @@ def test_the_advice_and_both_resets_decide_with_the_same_plan(
                                 else "app_process")
         monkeypatch.setattr(onboard, "start_removal_for_chat",
                             lambda *a, **k: {"status": "removing"})
-        oa.reset_system(SID)
+        user_confirmed(oa.reset_system, SID)
     assert seen and seen[-1].get("status") == "onboarded", seen
 
 
@@ -483,7 +484,7 @@ def test_a_half_done_onboarding_of_a_new_system_is_still_started_over_by_reset(w
     _chat_until_resolved()
     again = oa.discover(WORLD_SID)
     assert _recommends_reset(again["error"]), again
-    assert _agent_tools().reset_system(WORLD_SID).get("status") == "session_cleared"
+    assert user_confirmed(_agent_tools().reset_system, WORLD_SID).get("status") == "session_cleared"
     assert "error" not in oa.discover(WORLD_SID)
 
 

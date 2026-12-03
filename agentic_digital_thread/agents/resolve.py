@@ -5,6 +5,7 @@
 
 import logging, re, datetime
 from fastapi import APIRouter, Depends
+from . import system_access
 from .steward_gate import check_steward
 from . import joinpath_rule_link as _jp_rule
 from .rule_status import rule_active as _rule_active
@@ -19,6 +20,13 @@ from .identifier_translation import (PATTERN_GRAMMAR_LITERAL, RESOLVER_PLACEHOLD
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/thread", tags=["thread"])
+
+
+def _skip(sys_id: str, queried_systems) -> bool:
+    """Whether a resolve pass leaves ``sys_id`` alone: it already answered,
+    or the bound caller may not read it (``system_access``: its runtime
+    requires a group the caller does not hold; audit 1202, 02/A3)."""
+    return sys_id in queried_systems or not system_access.permits(sys_id)
 
 
 def _query_for_system(sys_id: str, schema: str, sql: str, params=None) -> dict:
@@ -286,7 +294,7 @@ def _try_direct_match(rules, identifier, queried_systems, raw, resolution, unifi
     for rule in rules:
         src_sys = rule.get("src_sys", "")
         src_field = rule.get("src_field", "")
-        if src_sys in queried_systems or not src_field or "." in src_field:  # tag path: no SQL
+        if _skip(src_sys, queried_systems) or not src_field or "." in src_field:  # tag path: no SQL
             continue
         schema = get_schema(src_sys)
         if not schema:
@@ -404,7 +412,7 @@ def _try_pattern_transform(rules, identifier, queried_systems, raw, resolution, 
             continue
         transformed, tgt_sys, tgt_field, src_pat, tgt_pat = hit
         schema = get_schema(tgt_sys)
-        if not schema or tgt_sys in queried_systems:
+        if not schema or _skip(tgt_sys, queried_systems):
             continue
         table_name = _target_table(tgt_sys, schema, tgt_field)
         if not table_name:
@@ -474,7 +482,7 @@ def _follow_joinpaths(tgt_sys: str, row: dict, queried_systems, raw, resolution,
     for jp in joins:
         join_sys = jp.get("to_sys", "")
         join_schema = get_schema(join_sys)
-        if not join_schema or join_sys in queried_systems:
+        if not join_schema or _skip(join_sys, queried_systems):
             continue
         join_tbl = (jp.get("to_tbl") or "").split(".")[-1]
         join_fld, from_fld = jp.get("to_fld", ""), jp.get("from_fld", "")
@@ -632,7 +640,7 @@ def _try_brute_force(concept, identifier, queried_systems, raw, resolution, unif
     for cf in concept_fields:
         sys_id = cf.get("sys_id", "")
         field_name = cf.get("field_name", "").split(".")[-1]
-        if sys_id in queried_systems or not field_name:
+        if _skip(sys_id, queried_systems) or not field_name:
             continue
         schema = get_schema(sys_id)
         sys_name = get_name(sys_id)
@@ -679,7 +687,7 @@ def _try_entity_anchored(concept, identifier, queried_systems, raw, resolution, 
         sys_id = cf.get("sys_id", "")
         field_name = (cf.get("field_name", "") or "").split(".")[-1]
         table_name = (cf.get("table_name", "") or "").split(".")[-1]
-        if sys_id in queried_systems or not field_name or not table_name:
+        if _skip(sys_id, queried_systems) or not field_name or not table_name:
             continue
         schema = get_schema(sys_id)
         sys_name = get_name(sys_id)
@@ -758,9 +766,10 @@ def thread_resolve(body: ResolveRequest):
     return {"entity_type": entity_type, "identifier": identifier, "raw": raw, "resolution": resolution, "unified": unified, "correlations": correlations, "boundaries": boundaries}
 
 
-@router.post("/resolve")
+@router.post("/resolve", dependencies=[Depends(system_access.bind_caller)])
 async def thread_resolve_route(body: ResolveRequest):
-    """Resolve one entity across every system. Sync body: ``thread_resolve``."""
+    """Resolve one entity across every system the caller may read
+    (``system_access``, bound by the dependency). Sync body: ``thread_resolve``."""
     return await offload(thread_resolve, body)
 
 
@@ -1001,7 +1010,7 @@ def _sample_identifier_values(sys_id: str, field_name: str, table_name: str) -> 
     schema), never connection material. Returns ``[]`` for a system that is
     unknown or not onboarded."""
     entry = catalog.get(sys_id)
-    if not entry or entry.get("status") != "onboarded":
+    if not entry or entry.get("status") != "onboarded" or not system_access.permits(sys_id):
         return []
     validate_identifier(field_name)
     validate_identifier(table_name)
@@ -1046,7 +1055,9 @@ def thread_entities():
     return entities
 
 
-@router.get("/entities")
+@router.get("/entities", dependencies=[Depends(system_access.bind_caller)])
 async def thread_entities_route():
-    """Return sample entities available for Digital Thread exploration, dynamically from onboarded systems. Sync body: ``thread_entities``."""
+    """Return sample entities available for Digital Thread exploration,
+    dynamically from the onboarded systems the caller may read
+    (``system_access``, bound by the dependency). Sync body: ``thread_entities``."""
     return await offload(thread_entities)

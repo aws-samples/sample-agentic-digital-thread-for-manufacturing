@@ -18,8 +18,9 @@ app-signed claim under the reserved tool-call argument
      (Quick, any M2M MCP client) can never smuggle a value through, and tool
      signatures never see an unexpected argument.
   2. When the per-system operator env ``SYSTEM_REQUIRED_GROUP`` is set, the
-     policy is LIVE: the claim is verified (via the key behind
-     ``SYSTEM_IDENTITY_CLAIM_SECRET_ARN``) and group membership enforced —
+     policy is LIVE: the claim is verified (with the PUBLIC key of the KMS
+     key whose ARN ``SYSTEM_IDENTITY_CLAIM_SECRET_ARN`` holds; this runtime
+     cannot sign) and group membership enforced —
      and any state that prevents verification (no key ARN configured, key
      unreadable, claim missing/invalid) fails CLOSED with an honest deny.
      Group unset ⇒ allow-all (engine-generic default; the group is a
@@ -42,7 +43,10 @@ import os
 
 from .auth.identity_claim import (
     RESERVED_CLAIM_ARG as IDENTITY_CLAIM_ARG,
+    ClaimKeyError,
     ClaimVerificationError,
+    reset_verifier_cache,
+    verifier_for,
     verify_claim,
 )
 from .chart_intent import RESERVED_CHART_ARG, parse_chart_intent
@@ -165,36 +169,32 @@ def identity_deny_texts(system: str = "example-system", group: str = "example-gr
     )
 
 
-# Process-constant signing-key cache (successful reads only; failures retried).
-_identity_claim_secret = None
+def reset_identity_claim_verifier_cache() -> None:
+    """Forget the cached public key (tests + key replacement)."""
+    reset_verifier_cache()
 
 
-def reset_identity_claim_secret_cache() -> None:
-    """Clear the cached signing secret (tests + key rotation)."""
-    global _identity_claim_secret
-    _identity_claim_secret = None
+def _fetch_identity_claim_verifier():
+    """The cached public-key verifier for the KMS key the env names, or None.
 
-
-def _fetch_identity_claim_secret():
-    """Return the identity-claim signing secret, or None. Value never logged (R4)."""
-    global _identity_claim_secret
-    if _identity_claim_secret:
-        return _identity_claim_secret
-    secret_arn = os.environ.get(IDENTITY_CLAIM_SECRET_ARN_ENV, "").strip()
-    if not secret_arn:
+    The env (``SYSTEM_IDENTITY_CLAIM_SECRET_ARN``, a historical name) holds
+    the KMS key ARN; the public key is fetched once with kms:GetPublicKey and
+    signatures are checked locally, so this runtime cannot mint a claim
+    (audit 04/#4). A Secrets Manager ARN left by an older deploy is refused
+    (no shared-secret fallback). No key material is logged (R4)."""
+    key_arn = os.environ.get(IDENTITY_CLAIM_SECRET_ARN_ENV, "").strip()
+    if not key_arn:
+        return None
+    if not key_arn.startswith("arn:") or ":kms:" not in key_arn:
+        logger.warning("%s does not name a KMS key; redeploy to refresh it",
+                       IDENTITY_CLAIM_SECRET_ARN_ENV)
         return None
     try:
-        import boto3  # lazy: only enforcing runtimes reach here
+        return verifier_for(key_arn)
+    except ClaimKeyError as exc:
+        logger.warning("identity-claim public key read failed (%s)", exc)
+        return None
 
-        resp = boto3.client("secretsmanager").get_secret_value(SecretId=secret_arn)
-        secret = resp.get("SecretString") or ""
-    except Exception:
-        logger.warning("identity-claim signing secret read failed", exc_info=True)
-        return None
-    if not secret:
-        return None
-    _identity_claim_secret = secret
-    return secret
 
 
 def enforce_identity_claim(arguments, system_id):
@@ -227,11 +227,11 @@ def enforce_identity_claim(arguments, system_id):
         return IDENTITY_DENY_KEY_UNCONFIGURED.format(system=system_id)
     if not token or not isinstance(token, str):
         return IDENTITY_DENY_MISSING.format(system=system_id, group=required_group)
-    secret = _fetch_identity_claim_secret()
-    if not secret:
+    verifier = _fetch_identity_claim_verifier()
+    if verifier is None:
         return IDENTITY_DENY_KEY_UNREADABLE.format(system=system_id)
     try:
-        claims = verify_claim(token, secret)
+        claims = verify_claim(token, verifier)
     except ClaimVerificationError:
         # Typed failure; never log the token or its contents.
         return IDENTITY_DENY_INVALID.format(system=system_id)

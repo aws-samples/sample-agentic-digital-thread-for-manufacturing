@@ -167,16 +167,61 @@ def _statements_granting(template: dict, suffix: str) -> list[dict]:
 
 @pytest.fixture(scope="session")
 def templates(tmp_path_factory) -> dict[str, dict]:
-    return _synth_templates(tmp_path_factory.mktemp("secret_grant"))
+    """The CLI synth when this checkout has a cached lookup account, else the
+    credential-free app.py synth (tests/_app_synth.py), so the grants are
+    checked everywhere instead of skipped."""
+    if _resolve_cdk() and _cached_lookup_account():
+        return _synth_templates(tmp_path_factory.mktemp("secret_grant"))
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from _app_synth import synth_app
+    return synth_app(tmp_path_factory.mktemp("secret_grant_app"), {})
 
 
 # ---------------------------------------------------------------------------
 # Runtime role (ADTAgentCoreStack): orchestrator and system runtimes
 # ---------------------------------------------------------------------------
-def test_runtime_role_keeps_the_lowercase_adt_grant(templates):
-    """``secret:adt*`` covers the per-system agent-config and connection
-    secrets every system runtime reads at start."""
-    assert _statements_granting(templates[AGENTCORE_STACK], LOWER_ADT)
+#: The secret-name prefixes the shared runtime role reads (audit 04/#4).
+RUNTIME_PREFIXES = (":secret:adt/agent-config/*", ":secret:adt/conn/*",
+                    ":secret:adt/systems/*", ":secret:bedrock-agentcore*")
+
+
+def test_runtime_role_reads_the_per_system_prefixes(templates):
+    """The per-system agent-config and connection secrets every system
+    runtime reads at start, by their own prefixes."""
+    for suffix in RUNTIME_PREFIXES:
+        assert _statements_granting(templates[AGENTCORE_STACK], suffix), suffix
+
+
+def _runtime_role_secret_resources(template: dict) -> list[str]:
+    """GetSecretValue resources of the shared runtime role: its inline
+    policies and its default policy (logical ids starting RuntimeRole)."""
+    resources = []
+    for logical_id, resource in template.get("Resources", {}).items():
+        if not logical_id.startswith("RuntimeRole"):
+            continue
+        props = resource.get("Properties", {})
+        docs = [p.get("PolicyDocument", {}) for p in props.get("Policies", []) or []]
+        if resource.get("Type") == "AWS::IAM::Policy":
+            docs.append(props.get("PolicyDocument", {}))
+        for doc in docs:
+            for statement in doc.get("Statement", []):
+                actions = statement.get("Action", [])
+                actions = [actions] if isinstance(actions, str) else actions
+                if "secretsmanager:GetSecretValue" in actions:
+                    resources.extend(_flat_resources(statement))
+    return resources
+
+
+def test_runtime_role_has_no_adt_name_wildcard(templates):
+    """Audit 04/#4: ``secret:adt*`` also matched the demo Admin password,
+    the Quick connector's client secret, the Tulip credentials and any
+    unrelated adt-prefixed secret in the account."""
+    resources = _runtime_role_secret_resources(templates[AGENTCORE_STACK])
+    assert resources, "expected the runtime role's secret reads"
+    for resource in resources:
+        assert LOWER_ADT + '"' not in resource and not resource.endswith(LOWER_ADT), resource
+        assert "adt-demo-password" not in resource, resource
+        assert "adt-quick-client-secret" not in resource, resource
 
 
 def test_runtime_role_reads_no_demo_database_owner_secret(templates):
@@ -195,26 +240,50 @@ def test_runtime_role_reads_no_demo_database_owner_secret(templates):
 # ---------------------------------------------------------------------------
 # Onboarding runtime role (ADTOnboardingStack) — discover-path reader
 # ---------------------------------------------------------------------------
-def test_onboarding_role_grants_owner_variants_read_only(templates):
-    """The onboarding runtime's discover path resolves records-first nodes
-    (onboard_agent.discover → resolve_connection → _discover_postgres), so it
-    needs READ on Adt*/DatabaseSecret* — and MUST NOT get write actions on the
-    owner secrets (they live in a separate GetSecretValue-only statement)."""
+def test_onboarding_role_has_no_owner_secret_name_wildcard(templates):
+    """Audit 04/#5: no ``AdtDbSecret*`` / ``DatabaseSecret*`` name wildcard
+    on the onboarding role (the second is CDK's generated prefix for any
+    construct named DatabaseSecret, so it matched other applications'
+    secrets in a shared account)."""
     template = templates[ONBOARDING_STACK]
     for suffix in (UPPER_ADT, ERP_OWNER):
-        granting = _statements_granting(template, suffix)
-        assert granting, f"no GetSecretValue statement grants {suffix} in {ONBOARDING_STACK}"
-        for stmt in granting:
-            actions = stmt.get("Action", [])
-            if isinstance(actions, str):
-                actions = [actions]
-            write_actions = {a for a in actions if a not in (
-                "secretsmanager:GetSecretValue",
-            )}
-            assert not write_actions, (
-                f"owner-secret statement for {suffix} must be read-only, "
-                f"found extra actions: {sorted(write_actions)}"
-            )
+        assert not _statements_granting(template, suffix), suffix
+
+
+@pytest.fixture(scope="module")
+def simulator_templates(tmp_path_factory) -> dict[str, dict]:
+    """A synth with both demo databases (the simulator implies the seed)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from _app_synth import synth_app
+    return synth_app(tmp_path_factory.mktemp("secret_grant_sim"), {"with_simulator": "true"})
+
+
+def test_onboarding_role_reads_exactly_the_demo_owner_secrets(simulator_templates):
+    """The discover path resolves a demo SQL System node's secret_arn, which
+    names the seed or ERP owner secret: read on exactly those two ARNs, read
+    only, in a policy attached to the onboarding role from the compute stack
+    (which depends on both databases and on the onboarding stack)."""
+    compute = simulator_templates["ADTComputeStack"]
+    (policy,) = [r["Properties"] for lid, r in compute["Resources"].items()
+                 if lid.startswith("OnboardingDemoDbSecretRead")
+                 and r["Type"] == "AWS::IAM::Policy"]
+    (statement,) = policy["PolicyDocument"]["Statement"]
+    assert statement["Action"] == "secretsmanager:GetSecretValue"
+    resources = json.dumps(statement["Resource"])
+    assert "*" not in resources, resources
+    assert len(statement["Resource"]) == 2, resources
+    assert all("Fn::ImportValue" in json.dumps(r) for r in statement["Resource"]), resources
+    assert "OnboardingRuntimeRole" in json.dumps(policy["Roles"])
+
+
+def test_onboarding_stack_reads_only_its_own_prefixes(templates):
+    """Every secret read in the onboarding stack is a per-system prefix (the
+    runtime role) or AgentCore's own (the gateway role)."""
+    for statement in _get_secret_value_statements(templates[ONBOARDING_STACK]):
+        for resource in _flat_resources(statement):
+            assert any(p in resource for p in (
+                ":secret:adt/conn/*", ":secret:adt/systems/*",
+                ":secret:bedrock-agentcore")), resource
 
 
 def _neptune_actions(template: dict) -> set[str]:
@@ -229,16 +298,15 @@ def test_agentcore_runtime_role_graph_tier_is_write_not_delete(templates):
     process. The shared runtime role therefore carries the write tier from the
     ONE stacks/_graph_access.py helper and must NEVER gain DeleteDataViaQuery."""
     actions = _neptune_actions(templates[AGENTCORE_STACK])
-    assert {"ExecuteQuery", "ReadDataViaQuery", "WriteDataViaQuery"} <= actions, actions
+    assert {"ReadDataViaQuery", "WriteDataViaQuery"} <= actions, actions
     assert "DeleteDataViaQuery" not in actions, actions
 
 
-def test_onboarding_runtime_role_graph_tier_includes_delete(templates):
-    """ADR-0069: the onboarding runtime role carries the delete tier (the only
-    runtime role that does). It was granted for reset_system's DETACH DELETE;
-    reset_system now runs in the app, not on this runtime (RUNTIME_TOOLS). The
-    tier is kept until a follow-up checks whether any RUNTIME_TOOLS path still
-    deletes."""
+def test_onboarding_runtime_role_graph_tier_is_read_only(templates):
+    """ADR-0069: the onboarding runtime's exported tools only read the graph
+    (reset_system's DETACH DELETE runs in the app), so its role has the read
+    tier (pinned in detail by tests/test_onboarding_runtime_stack.py). This
+    test was skipped wherever no CLI lookup cache existed and had gone stale."""
     actions = _neptune_actions(templates[ONBOARDING_STACK])
-    assert "DeleteDataViaQuery" in actions, actions
-    assert "WriteDataViaQuery" in actions, actions
+    assert "ReadDataViaQuery" in actions, actions
+    assert not {"WriteDataViaQuery", "DeleteDataViaQuery"} & actions, actions

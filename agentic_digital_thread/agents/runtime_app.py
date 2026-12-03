@@ -165,8 +165,8 @@ from .runtime_asgi import (  # noqa: E402,F401 - deliberate re-export surface
     IdentityClaimASGIMiddleware,
     enforce_identity_claim,
     identity_deny_texts,
-    reset_identity_claim_secret_cache,
-    _fetch_identity_claim_secret,
+    reset_identity_claim_verifier_cache,
+    _fetch_identity_claim_verifier,
     _pop_identity_from_mcp_body,
 )
 
@@ -2929,7 +2929,7 @@ def _new_turn_state(payload, context):
     from types import SimpleNamespace
     session_id = payload.get("sessionId") or getattr(context, "session_id", None) or "default"
     raw_prompt = payload.get("prompt", "Hello")
-    logger.info("=== ORCHESTRATOR INVOKED [%s] === session=%s prompt=%s", _IMAGE_VERSION, session_id, raw_prompt[:80])
+    logger.info("=== ORCHESTRATOR INVOKED [%s] === session=%s prompt_chars=%d", _IMAGE_VERSION, session_id, len(raw_prompt or ""))  # no prompt text (audit 1202, 05/#2)
     # tryItCandidate / metricLayerResults are RESERVED — popped unconditionally.
     prompt, graph_first_events, planned_with = _reserved_key_prelude(
         payload, raw_prompt, session_id)

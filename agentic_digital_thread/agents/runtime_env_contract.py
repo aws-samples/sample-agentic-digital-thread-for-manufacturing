@@ -454,6 +454,7 @@ def _onboarding_env(s: RuntimeEnvSources) -> dict:
         "GRAPH_IDENTIFIER": s.graph_id,
         "BEDROCK_MODEL": s.bedrock_model or default_bedrock_model(s.region),
         **_observability_env(s),
+        **_deployed_target_rules_env(),
     }
     if s.workshop:
         env.update(WORKSHOP_ENV)
@@ -500,7 +501,17 @@ def _system_env(s: RuntimeEnvSources, *, system_id: str, system_name: str,
         "DATASET_REF_BUCKET": s.dataset_ref_bucket,
         "ONBOARDING_SESSIONS_TABLE": _resolved_table(s),
         "ADT_SYSTEM_GUIDANCE_TABLE": _resolved_guidance_table(s),
+        **_deployed_target_rules_env(),
     }
+
+
+def _deployed_target_rules_env() -> dict:
+    """``ADT_DENY_LOCAL_TARGETS=true`` on every deployed runtime that dials a
+    connector (onboarding discover/test, system agents). A runtime carries no
+    Cognito pool id, so without this key ``connection_security.deployed_rules``
+    stays off there and loopback targets are still allowed (audit 1202,
+    03/F5). No connector target ever lives on a runtime's own host."""
+    return {"ADT_DENY_LOCAL_TARGETS": "true"}
 
 
 def build_env(role: str, sources: RuntimeEnvSources, **system_kwargs) -> dict:

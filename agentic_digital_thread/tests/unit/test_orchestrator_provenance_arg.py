@@ -141,7 +141,7 @@ def _fake_user_token(sub="user-1", groups=("ops",)) -> str:
 
 
 def test_identity_and_provenance_are_separate_args(monkeypatch):
-    monkeypatch.setattr(orch, "_fetch_identity_claim_secret", lambda: "k")
+    monkeypatch.setattr(orch, "_fetch_identity_claim_signer", lambda: __import__("tests.unit._claim_keys", fromlist=["LocalSigner"]).LocalSigner())
     client = FakeClient()
     wrapped = orch._wrap_gateway_client_with_identity_claim(client, _fake_user_token())
     wrapped = orch._wrap_gateway_client_with_provenance_context(wrapped, SID)

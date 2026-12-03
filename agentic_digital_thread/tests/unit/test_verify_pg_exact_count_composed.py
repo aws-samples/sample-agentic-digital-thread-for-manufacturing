@@ -34,7 +34,10 @@ class _Cursor:
 def test_the_exact_count_is_a_composed_statement(monkeypatch):
     cur = _Cursor()
     conn = types.SimpleNamespace(cursor=lambda: cur, close=lambda: None)
-    monkeypatch.setattr(onboard.pgdriver, "connect", lambda dsn: conn)
+    monkeypatch.setattr(onboard.pgdriver, "connect", lambda *a, **k: conn)
+    # verify connects pinned to the validated address (audit 1202, 03/F4).
+    monkeypatch.setattr("agents.connection_security.validate_connection_target",
+                        lambda *a, **k: "")
     monkeypatch.setattr(db, "pg_row_estimates", lambda c, schema: {"alpha": 7})
 
     tables, rows, err = onboard._verify_pg_reachability("postgresql://example.com/db", "sch_a")

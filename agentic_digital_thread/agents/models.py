@@ -13,6 +13,8 @@ class AskRequest(BaseModel):
     # Caller-provided Conversation Session (ADR-0005): honored for Memory
     # Events/Summaries coherence. Distinct from the ephemeral Runtime Session.
     session_id: str | None = None
+    # Accepted for older clients and IGNORED: every ask route takes the user
+    # from the admitted request, never from the body (audit 1202, 01/F2).
     user_id: str | None = None
     # Optional client temporal context (agents.time_context): the user's IANA
     # timezone (e.g. "America/Denver") and locale tag (e.g. "en-US"). Validated
@@ -35,9 +37,26 @@ class AskRequest(BaseModel):
     retry: bool | None = None
 
 
+#: Longest identifier a resolve or learn request may carry (audit 1202,
+#: 03/F6): identity-rule patterns are matched with regular expressions whose
+#: cost grows with the input, and no plant identifier comes near this length.
+MAX_IDENTIFIER_CHARS = 256
+
+
+def _no_control_chars(value: str) -> str:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("must not contain control characters")
+    return value
+
+
 class ResolveRequest(BaseModel):
-    entity_type: str
-    identifier: str
+    entity_type: str = Field(max_length=64)
+    identifier: str = Field(min_length=1, max_length=MAX_IDENTIFIER_CHARS)
+
+    @field_validator("identifier")
+    @classmethod
+    def _identifier_printable(cls, value: str) -> str:
+        return _no_control_chars(value)
 
 
 class LearnRequest(BaseModel):
@@ -56,8 +75,18 @@ class LearnRequest(BaseModel):
     # system. /api/thread/learn checks that both runtime readers read them
     # alike (resolve.reader_disagreement); a request without them is checked
     # on a value built from the pattern only.
-    example_identifier: str = ''
-    example_matched_value: str = ''
+    example_identifier: str = Field(default='', max_length=MAX_IDENTIFIER_CHARS)
+    example_matched_value: str = Field(default='', max_length=MAX_IDENTIFIER_CHARS)
+
+    @field_validator("example_identifier", "example_matched_value",
+                     "source_pattern", "target_pattern")
+    @classmethod
+    def _examples_printable(cls, value: str) -> str:
+        # The same cap as /resolve: these values reach the same regex
+        # readers (audit 1202, 03/F6).
+        if len(value) > MAX_IDENTIFIER_CHARS:
+            raise ValueError(f"must be at most {MAX_IDENTIFIER_CHARS} characters")
+        return _no_control_chars(value)
     # correlation fields
     concept_a: str = ''
     concept_b: str = ''

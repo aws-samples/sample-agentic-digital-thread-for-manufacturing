@@ -57,12 +57,10 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _INTERCEPTOR_SRC = os.path.join(_REPO_ROOT, "lambda-quick-interceptor")
 _IDENTITY_CLAIM_SRC = os.path.join(
     _REPO_ROOT, "agentic_digital_thread", "agents", "auth", "identity_claim.py")
-#: MUST equal agents/auth/identity_claim.py::IDENTITY_CLAIM_SECRET_NAME (pinned
-#: by test — the stacks package cannot import the app package).
-IDENTITY_CLAIM_SECRET_NAME = "adt/identity-claim-key"  # nosec B105 - secret NAME, not a credential
-#: App-task env flag set to "1" exactly when the task role is granted read on
-#: that key. MUST equal agents/auth/delegated_identity.py::
-#: IDENTITY_CLAIM_KEY_READABLE_ENV (pinned by test); the app reads the key
+#: App-task env flag set to "1" exactly when the task role is granted
+#: kms:GetPublicKey and kms:Sign on the identity-claim key
+#: (stacks/_identity_claim_key.py). MUST equal agents/auth/delegated_identity.py::
+#: IDENTITY_CLAIM_KEY_READABLE_ENV (pinned by test); the app uses the key
 #: only when it is set.
 IDENTITY_CLAIM_KEY_READABLE_ENV = "IDENTITY_CLAIM_KEY_READABLE"
 #: The Cognito app client AWS Quick's MCP connector signs in with (Service
@@ -211,8 +209,8 @@ def create_quick_request_interceptor(scope: Construct, gateway_role: iam.Role) -
 
     The asset is STAGED under ``cdk.out`` (``cdk synth`` never writes into the
     checkout): the handler plus a COPY of the ONE claim implementation. The
-    function reads ONLY the identity-claim signing key (by name); the gateway
-    role may invoke ONLY this function.
+    function may only kms:Sign with the identity-claim key (the stack's
+    ``identity_claim_key``); the gateway role may invoke ONLY this function.
     """
     asset_dir = stage_tree(scope, "quick-interceptor", _INTERCEPTOR_SRC,
                            extra_files={"identity_claim.py": _IDENTITY_CLAIM_SRC})
@@ -225,23 +223,12 @@ def create_quick_request_interceptor(scope: Construct, gateway_role: iam.Role) -
         memory_size=256,
         description="ADR-0079: mints the ADR-0049 identity claim for delegated Quick-gateway calls",
     )
-    fn.add_to_role_policy(iam.PolicyStatement(
-        actions=["secretsmanager:GetSecretValue"],
-        resources=[identity_claim_key_arn_pattern(scope)],
-    ))
+    scope.identity_claim_key.grant(fn, "kms:Sign")
     gateway_role.add_to_policy(iam.PolicyStatement(
         actions=["lambda:InvokeFunction"],
         resources=[fn.function_arn],
     ))
     return fn
-
-
-def identity_claim_key_arn_pattern(scope: Construct) -> str:
-    """ARN pattern of the by-NAME signing key (Secrets Manager adds a suffix)."""
-    from aws_cdk import Stack
-    stack = Stack.of(scope)
-    return (f"arn:aws:secretsmanager:{stack.region}:{stack.account}:secret:"
-            f"{IDENTITY_CLAIM_SECRET_NAME}-*")
 
 
 def quick_gateway_auth_props(stack, cfg: Optional[QuickOidcConfig], gateway_role: iam.Role) -> dict:

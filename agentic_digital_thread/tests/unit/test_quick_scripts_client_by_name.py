@@ -139,8 +139,15 @@ def test_mint_sends_the_client_secret_on_stdin_never_in_argv(tmp_path):
     assert not [a for a in request["argv"] if "secret-service-id" in a]
 
 
-def test_default_mint_prints_the_shared_query_gateway(tmp_path):
+def test_mint_without_an_output_flag_prints_no_bearer(tmp_path):
+    """Audit 05/#7: the bearer reaches stdout only with --header or --json."""
     result = _run(tmp_path)
+    assert result.returncode == 2
+    assert result.stdout == ""
+
+
+def test_default_mint_prints_the_shared_query_gateway(tmp_path):
+    result = _run(tmp_path, "--header")
     assert result.returncode == 0, result.stderr
     assert result.stdout == "Authorization: Bearer token\n"
     assert f"# Gateway MCP URL: {_QUERY_URL}" in result.stderr
@@ -152,7 +159,7 @@ def test_quick_mint_uses_quicks_client_scope_and_gateway(tmp_path):
     assert "client_id=quick-id" in request["fields"]
     assert "scope=adt-quick/bridge" in request["fields"]
     assert request["stdin"] == "secret-quick-id"
-    result = _run(tmp_path, "--quick")
+    result = _run(tmp_path, "--quick", "--header")
     assert result.returncode == 0, result.stderr
     assert result.stdout == "Authorization: Bearer token\n"
     assert f"# Gateway MCP URL: {_QUICK_URL}" in result.stderr
@@ -161,13 +168,13 @@ def test_quick_mint_uses_quicks_client_scope_and_gateway(tmp_path):
 
 
 def test_the_gateway_can_be_named_explicitly(tmp_path):
-    result = _run(tmp_path, GATEWAY_NAME="adt-quick-gw")
+    result = _run(tmp_path, "--header", GATEWAY_NAME="adt-quick-gw")
     assert result.returncode == 0, result.stderr
     assert f"# Gateway MCP URL: {_QUICK_URL}" in result.stderr
 
 
 def test_a_missing_gateway_is_reported(tmp_path):
-    result = _run(tmp_path, GATEWAY_NAME="adt-nope-gw")
+    result = _run(tmp_path, "--header", GATEWAY_NAME="adt-nope-gw")
     assert result.returncode == 0, result.stderr
     assert "gateway 'adt-nope-gw' not found" in result.stderr
     assert "Gateway MCP URL" not in result.stderr

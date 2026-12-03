@@ -118,11 +118,15 @@ class _Postgres:
     def __init__(self):
         self.logins = []
 
-    def connect(self, dsn, **kwargs):
+    def connect(self, dsn=None, **kwargs):
         from agents import pgdriver
-        parts = urlsplit(dsn)
-        self.logins.append((parts.hostname, parts.username, parts.path.lstrip("/")))
-        if not parts.username or not parts.path.lstrip("/"):
+        if dsn is not None:
+            parts = urlsplit(dsn)
+            login = (parts.hostname, parts.username, parts.path.lstrip("/"))
+        else:  # keyword arguments (audit 1202, 03/F4: never a raw DSN)
+            login = (kwargs.get("host"), kwargs.get("user"), kwargs.get("dbname"))
+        self.logins.append(login)
+        if not login[1] or not login[2]:
             raise pgdriver.OperationalError("no user or database in the connection")
         cursor = types.SimpleNamespace(execute=lambda *a, **k: None, fetchone=lambda: (1,),
                                        close=lambda: None)

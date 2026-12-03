@@ -120,7 +120,7 @@ class _FakeConn:
 def _install_fake_pg(monkeypatch, log, fail_tables=()):
     from agents import pgdriver
     monkeypatch.setattr(pgdriver, "connect",
-                        lambda conn_str, **kw: _FakeConn(log, fail_tables))
+                        lambda *a, **kw: _FakeConn(log, fail_tables))
     monkeypatch.setattr("agents.connection_security.validate_connection_target",
                         lambda *a, **k: "")
 

@@ -65,10 +65,15 @@ def _prompts() -> list:
     return out
 
 
+#: The bridge's read tools carry readOnlyHint, as the real bridge registers
+#: them (query_bridge_server._READ_ONLY_TOOLS); submit_query starts a job and
+#: carries none, so discovery leaves it out (audit 1202, 03/F3).
+_READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
 _TOOLS = [
-    {"name": PROMPTS_TOOL, "inputSchema": {"type": "object", "properties": {}}},
+    {"name": PROMPTS_TOOL, "inputSchema": {"type": "object", "properties": {}},
+     "annotations": _READ_ONLY},
     {"name": RESULT_TOOL, "inputSchema": {"type": "object", "properties": {
-        "job_id": {"type": "string"}}}},
+        "job_id": {"type": "string"}}}, "annotations": _READ_ONLY},
     {"name": SUBMIT_TOOL, "inputSchema": {"type": "object", "properties": {
         "question": {"type": "string"}, "plant": {"type": "string"}}}},
 ]
@@ -102,9 +107,14 @@ def _gateway_tables(monkeypatch, **kwargs) -> list:
             super().__init__(*a, **kw)
     monkeypatch.setattr(httpx, "Client", _Client)
     try:
+        # The integrator allowlisted every tool the gateway serves
+        # (allowed_tools), submit_query included: it carries no
+        # readOnlyHint and would otherwise be left out (audit 1202, 03/F3).
+        served = [t["name"] for t in (kwargs.get("tools") or _TOOLS)]
         result = REAL_DISCOVER_MCP({"connection_string": "https://gw.example.com/mcp",
                                     "connection_config": {"token": "t",
-                                                          "auth_scheme": "bearer"}})
+                                                          "auth_scheme": "bearer",
+                                                          "allowed_tools": served}})
     finally:
         monkeypatch.setattr(httpx, "Client", real_client)
     assert "error" not in result, result

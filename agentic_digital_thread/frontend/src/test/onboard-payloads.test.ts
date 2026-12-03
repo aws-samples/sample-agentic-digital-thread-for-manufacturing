@@ -21,7 +21,6 @@ import {
   buildResolveBody,
   buildScanBudgetPayload,
   buildSiteWiseDirectConnectionConfig,
-  buildSpecUploadBody,
   buildVerifyBody,
   confirmedMappingsFromRows,
   detectOpenApiSpec,
@@ -472,25 +471,15 @@ describe('admin edit-connection fields + body', () => {
 
 });
 
-describe('spec upload + postgres schema extraction', () => {
-  it('detects JSON OpenAPI specs → {filename, content}', () => {
+describe('OpenAPI spec detection + postgres schema extraction', () => {
+  it('detects JSON OpenAPI specs', () => {
     const text = JSON.stringify({ openapi: '3.0.0', paths: {} });
-    const { isSpec, specContent } = detectOpenApiSpec(text);
-    expect(isSpec).toBe(true);
-    expect(buildSpecUploadBody('api.json', specContent)).toEqual({
-      filename: 'api.json',
-      content: { openapi: '3.0.0', paths: {} },
-    });
+    expect(detectOpenApiSpec(text).isSpec).toBe(true);
+    expect(detectOpenApiSpec(JSON.stringify({ swagger: '2.0' })).isSpec).toBe(true);
   });
 
-  it('detects YAML specs → {filename, raw_yaml}; rejects non-specs', () => {
-    const yaml = 'openapi: 3.0.0\npaths: {}\n';
-    const det = detectOpenApiSpec(yaml);
-    expect(det.isSpec).toBe(true);
-    expect(buildSpecUploadBody('api.yaml', det.specContent)).toEqual({
-      filename: 'api.yaml',
-      raw_yaml: yaml,
-    });
+  it('detects YAML specs; rejects non-specs', () => {
+    expect(detectOpenApiSpec('openapi: 3.0.0\npaths: {}\n').isSpec).toBe(true);
     expect(detectOpenApiSpec('just some text').isSpec).toBe(false);
     expect(detectOpenApiSpec('{"info":{}}').isSpec).toBe(false);
   });

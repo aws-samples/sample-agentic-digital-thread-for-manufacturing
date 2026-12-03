@@ -433,8 +433,13 @@ def apply_adt_compute_suppressions(stack: cdk.Stack) -> None:
             NagPackSuppression(
                 id="AwsSolutions-COG1",
                 reason=(  # deliberate implicit concatenation of one multi-line string  # nosemgrep: string-concat-in-list
-                    "AdtAppUserPool is a demo user pool with the documented demo "
-                    "password. Strengthen the policy for production."
+                    "AdtAppUserPool requires 12 characters with upper and "
+                    "lower case and a digit, but no symbol: its demo password "
+                    "is generated without punctuation (changing the generator "
+                    "would replace every deployed password), and an override "
+                    "is checked for the same rules at synth. Every user an "
+                    "admin adds gets the same policy. For production, also "
+                    "require symbols or sign in through an external IdP."
                 ),
             ),
             NagPackSuppression(
@@ -538,10 +543,10 @@ _HIGHBYTE_OPCUA_SUPPRESSIONS = [
     NagPackSuppression(
         id="AwsSolutions-EFS1",
         reason=(  # deliberate implicit concatenation of one multi-line string  # nosemgrep: string-concat-in-list
-            "Sample EFS file system. Encryption at rest is left at the "
-            "default to avoid KMS-key dependencies in fresh regions "
-            "during the demo. Enable explicit KMS encryption for "
-            "production."
+            "Sample EFS file system for the HighByte hub. It IS encrypted "
+            "at rest (encrypted=True) with the AWS managed key for EFS, "
+            "so no customer managed KMS key has to exist in a fresh "
+            "Region. Use a customer managed key for production."
         ),
     ),
     NagPackSuppression(

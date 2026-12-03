@@ -28,7 +28,7 @@ os.environ.setdefault("POSTGRES_PASSWORD", "test-only-not-a-real-password")  # n
 import agents.connection_resolver as cr  # noqa: E402
 import agents.onboard as onboard  # noqa: E402
 import agents.onboard_agent as oa  # noqa: E402
-from tests.unit._chat_removal import removed_by_the_chat  # noqa: E402
+from tests.unit._chat_removal import removed_by_the_chat, user_confirmed  # noqa: E402
 from agents.catalog import node_is_onboarded  # noqa: E402
 from tests.unit.test_chat_reset_removes_only_what_was_onboarded import (  # noqa: E402,F401
     MCP_ARN, MCP_SID, Sessions, _register_mcp, cascade, sessions, sm)
@@ -145,7 +145,7 @@ def test_a_lost_provision_of_an_edited_registration_is_started_over(edited, cat,
                                                                     graph, sessions, cascade):
     sid, arn = edited
     sessions.put(sid, "provisioning")
-    res = oa.reset_system(sid)
+    res = user_confirmed(oa.reset_system, sid)
     assert res.get("status") == "session_cleared", res
     assert res.get("previous_status") == "provisioning"
     _kept(cat, secrets, sm, graph, cascade, sid, arn)
@@ -154,7 +154,7 @@ def test_a_lost_provision_of_an_edited_registration_is_started_over(edited, cat,
 def test_without_a_session_an_edited_registration_is_pointed_to_its_card(
         edited, cat, secrets, sm, graph, sessions, cascade):
     sid, arn = edited
-    res = oa.reset_system(sid)
+    res = user_confirmed(oa.reset_system, sid)
     assert res.get("reason") == "remove_in_app", res
     assert "Remove registration" in res["error"] and "Nothing was changed" in res["error"]
     _kept(cat, secrets, sm, graph, cascade, sid, arn)
@@ -166,7 +166,7 @@ def test_the_onboarding_runtime_starts_an_edited_registration_over(edited, cat, 
     sid, arn = edited
     monkeypatch.setenv("SYSTEM_ID", "onboarding")
     sessions.put(sid, "mapped")
-    res = oa.reset_system(sid)
+    res = user_confirmed(oa.reset_system, sid)
     assert res.get("status") == "session_cleared", res
     _kept(cat, secrets, sm, graph, cascade, sid, arn)
 
@@ -175,7 +175,7 @@ def test_the_onboarding_runtime_never_calls_a_connection_only_node_onboarded(
         edited, cat, secrets, sm, graph, sessions, cascade, monkeypatch):
     sid, arn = edited
     monkeypatch.setenv("SYSTEM_ID", "onboarding")
-    res = oa.reset_system(sid)
+    res = user_confirmed(oa.reset_system, sid)
     assert res.get("reason") == "remove_in_app", res
     assert "is onboarded" not in res["error"] and "Nothing was changed" in res["error"]
     _kept(cat, secrets, sm, graph, cascade, sid, arn)

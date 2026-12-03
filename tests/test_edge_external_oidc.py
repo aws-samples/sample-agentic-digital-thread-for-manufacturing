@@ -374,19 +374,24 @@ def test_onboarding_gateway_allows_the_edge_client_when_edge_auth_is_on(oidc_on)
     allowed = _allowed_clients(
         oidc_on["ADTOnboardingStack"], GATEWAYS["ADTOnboardingStack"]
     )
-    assert len(allowed) == 3, allowed
+    # The login client and the edge client; no service client (audit 04/#2).
+    assert len(allowed) == 2, allowed
     # Cross-stack: every entry is an Fn::ImportValue; resolve each through the
     # agentcore exports and require the edge client's Ref among them.
     resolved = [_import_target(agentcore, entry) for entry in allowed]
     assert {"Ref": edge_lid} in resolved, resolved
 
 
+#: Clients each gateway lists with edge auth off: the query gateway takes the
+#: login and service clients; the onboarding gateway only the login client.
+_EDGE_OFF_CLIENT_COUNT = {"ADTAgentCoreStack": 2, "ADTOnboardingStack": 1}
+
+
 @pytest.mark.parametrize("stack", sorted(GATEWAYS))
-def test_gateways_keep_exactly_two_clients_when_edge_auth_is_off(edge_off, stack):
-    """Off path stays byte-identical to the pre-edge baseline: exactly the
-    interactive login client and the service client."""
+def test_gateways_list_no_edge_client_when_edge_auth_is_off(edge_off, stack):
+    """Off path: no edge client on either gateway."""
     allowed = _allowed_clients(edge_off[stack], GATEWAYS[stack])
-    assert len(allowed) == 2, allowed
+    assert len(allowed) == _EDGE_OFF_CLIENT_COUNT[stack], allowed
     blob = json.dumps(allowed)
     assert "EdgeAuthClient" not in blob, allowed
 

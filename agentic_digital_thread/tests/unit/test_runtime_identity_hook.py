@@ -33,8 +33,11 @@ import pytest
 from agents import runtime_app as ra
 from agents import runtime_asgi as rasgi
 from agents.auth import identity_claim as ic
+from tests.unit._claim_keys import FakeBoto3, FakeKms, LocalSigner
 
-SECRET = "runtime-test-key"  # nosec B105 - not a credential: field/env/secret NAME, sentinel, or offline test fixture
+#: The orchestrator's signing key (kms:Sign stand-in) and its public half.
+SIGNER = LocalSigner()
+KEY_ARN = "arn:aws:kms:us-east-1:111122223333:key/11111111-2222-3333-4444-555555555555"
 SYSTEM = "erp"
 GROUP = "manufacturing-ops"
 
@@ -43,17 +46,17 @@ GROUP = "manufacturing-ops"
 def _clean_env(monkeypatch):
     monkeypatch.delenv(ra.REQUIRED_GROUP_ENV, raising=False)
     monkeypatch.delenv(ra.IDENTITY_CLAIM_SECRET_ARN_ENV, raising=False)
-    ra.reset_identity_claim_secret_cache()
+    ra.reset_identity_claim_verifier_cache()
     yield
-    ra.reset_identity_claim_secret_cache()
+    ra.reset_identity_claim_verifier_cache()
 
 
 @pytest.fixture()
 def enforcing(monkeypatch):
-    """Enforcement ON: both envs set, signing key readable."""
+    """Enforcement ON: both envs set, the key's public half readable."""
     monkeypatch.setenv(ra.REQUIRED_GROUP_ENV, GROUP)
-    monkeypatch.setenv(ra.IDENTITY_CLAIM_SECRET_ARN_ENV, "arn:aws:secretsmanager:us-east-1:111122223333:secret:adt/identity-claim-key-AbCdEf")
-    monkeypatch.setattr(rasgi, "_fetch_identity_claim_secret", lambda: SECRET)
+    monkeypatch.setenv(ra.IDENTITY_CLAIM_SECRET_ARN_ENV, KEY_ARN)
+    monkeypatch.setattr(rasgi, "_fetch_identity_claim_verifier", SIGNER.verifier)
 
 
 # --------------------------------------------------------------------------- #
@@ -114,7 +117,7 @@ def test_reserved_arg_popped_when_enforcement_disabled():
 
 
 def test_reserved_arg_popped_even_with_secret_env_but_no_group(monkeypatch):
-    monkeypatch.setenv(ra.IDENTITY_CLAIM_SECRET_ARN_ENV, "arn:aws:secretsmanager:us-east-1:111122223333:secret:x")
+    monkeypatch.setenv(ra.IDENTITY_CLAIM_SECRET_ARN_ENV, KEY_ARN)
     args = {ic.RESERVED_CLAIM_ARG: "whatever"}
     assert ra.enforce_identity_claim(args, SYSTEM) is None
     assert args == {}
@@ -139,14 +142,14 @@ def test_group_without_secret_env_fails_closed(monkeypatch):
 # enforcement allow/deny paths
 # --------------------------------------------------------------------------- #
 def test_valid_claim_with_required_group_allows(enforcing):
-    token = ic.mint_claim("user-1", ["other", GROUP], SECRET)
+    token = ic.mint_claim("user-1", ["other", GROUP], SIGNER)
     args = {"sql": "SELECT 1", ic.RESERVED_CLAIM_ARG: token}
     assert ra.enforce_identity_claim(args, SYSTEM) is None
     assert ic.RESERVED_CLAIM_ARG not in args
 
 
 def test_group_miss_denies(enforcing):
-    token = ic.mint_claim("user-1", ["viewer"], SECRET)
+    token = ic.mint_claim("user-1", ["viewer"], SIGNER)
     args = {ic.RESERVED_CLAIM_ARG: token}
     deny = ra.enforce_identity_claim(args, SYSTEM)
     assert deny == ra.IDENTITY_DENY_GROUP.format(system=SYSTEM, group=GROUP)
@@ -165,23 +168,54 @@ def test_invalid_claim_denies(enforcing):
 
 
 def test_expired_claim_denies(enforcing):
-    token = ic.mint_claim("user-1", [GROUP], SECRET, now=1_000)  # long past
+    token = ic.mint_claim("user-1", [GROUP], SIGNER, now=1_000)  # long past
     args = {ic.RESERVED_CLAIM_ARG: token}
     assert ra.enforce_identity_claim(args, SYSTEM) == ra.IDENTITY_DENY_INVALID.format(system=SYSTEM)
 
 
 def test_wrong_key_claim_denies(enforcing):
-    token = ic.mint_claim("user-1", [GROUP], "a-different-key")
+    token = ic.mint_claim("user-1", [GROUP], LocalSigner())
     args = {ic.RESERVED_CLAIM_ARG: token}
     assert ra.enforce_identity_claim(args, SYSTEM) == ra.IDENTITY_DENY_INVALID.format(system=SYSTEM)
 
 
 def test_unreadable_key_denies(monkeypatch):
     monkeypatch.setenv(ra.REQUIRED_GROUP_ENV, GROUP)
-    monkeypatch.setenv(ra.IDENTITY_CLAIM_SECRET_ARN_ENV, "arn:aws:secretsmanager:us-east-1:111122223333:secret:x")
-    monkeypatch.setattr(rasgi, "_fetch_identity_claim_secret", lambda: None)
-    token = ic.mint_claim("user-1", [GROUP], SECRET)
+    monkeypatch.setenv(ra.IDENTITY_CLAIM_SECRET_ARN_ENV, KEY_ARN)
+    monkeypatch.setattr(rasgi, "_fetch_identity_claim_verifier", lambda: None)
+    token = ic.mint_claim("user-1", [GROUP], SIGNER)
     args = {ic.RESERVED_CLAIM_ARG: token}
+    assert ra.enforce_identity_claim(args, SYSTEM) == ra.IDENTITY_DENY_KEY_UNREADABLE.format(system=SYSTEM)
+
+
+# --------------------------------------------------------------------------- #
+# asymmetric verification (audit 04/#4): public key only, no HMAC fallback
+# --------------------------------------------------------------------------- #
+def test_the_runtime_verifies_with_the_public_key_and_never_signs(monkeypatch):
+    """The verifier is fetched with kms:GetPublicKey (once) and claims are
+    checked locally: this runtime makes no kms:Sign call and reads no secret."""
+    kms = FakeKms(SIGNER)
+    monkeypatch.setitem(__import__("sys").modules, "boto3", FakeBoto3(kms))
+    monkeypatch.setenv(ra.REQUIRED_GROUP_ENV, GROUP)
+    monkeypatch.setenv(ra.IDENTITY_CLAIM_SECRET_ARN_ENV, KEY_ARN)
+    for _ in range(2):
+        args = {ic.RESERVED_CLAIM_ARG: ic.mint_claim("user-1", [GROUP], SIGNER)}
+        assert ra.enforce_identity_claim(args, SYSTEM) is None
+    assert kms.calls == [("get_public_key", KEY_ARN)]
+
+
+def test_a_secrets_manager_arn_is_not_a_key(monkeypatch):
+    """An env left by an older deploy (the HMAC secret's ARN) is refused, so
+    a claim signed with that shared secret can never verify here."""
+    import hashlib
+    import hmac
+
+    monkeypatch.setenv(ra.REQUIRED_GROUP_ENV, GROUP)
+    monkeypatch.setenv(ra.IDENTITY_CLAIM_SECRET_ARN_ENV,
+                       "arn:aws:secretsmanager:us-east-1:111122223333:secret:adt/identity-claim-key-AbCdEf")
+    seg = "eyJleHAiOjk5OTk5OTk5OTksImdyb3VwcyI6WyJtYW51ZmFjdHVyaW5nLW9wcyJdLCJpYXQiOjk5OTk5OTk4MDAsInN1YiI6InUifQ"
+    mac = hmac.new(b"old-shared-key", seg.encode(), hashlib.sha256).hexdigest()
+    args = {ic.RESERVED_CLAIM_ARG: f"{seg}.{mac}"}
     assert ra.enforce_identity_claim(args, SYSTEM) == ra.IDENTITY_DENY_KEY_UNREADABLE.format(system=SYSTEM)
 
 
@@ -325,7 +359,7 @@ def test_base_env_vars_carries_secret_arn_but_never_required_group(monkeypatch):
 
 def test_runtime_fetch_returns_none_when_env_unset(monkeypatch):
     monkeypatch.delenv(ra.IDENTITY_CLAIM_SECRET_ARN_ENV, raising=False)
-    assert ra._fetch_identity_claim_secret() is None
+    assert ra._fetch_identity_claim_verifier() is None
 
 
 def test_runtime_app_reexports_the_identity_surface():
@@ -378,7 +412,7 @@ def test_identity_claim_var_untouched_by_non_tools_call():
 
 
 def test_identity_claim_var_does_not_change_enforcement(enforcing):
-    claim = ic.mint_claim("u1", [GROUP], SECRET)
+    claim = ic.mint_claim("u1", [GROUP], SIGNER)
     _, deny, _ = ra._pop_identity_from_mcp_body(
         _tools_call_body({ic.RESERVED_CLAIM_ARG: claim}), SYSTEM)
     assert deny is None

@@ -45,7 +45,7 @@ from tests.unit.test_connect_new_system_custom_types import (  # noqa: E402,F401
     CONN_ARN, SID, _register_pg, cat, no_dns, secrets)
 from tests.unit.test_connect_new_system_credential_rotation import graph  # noqa: E402,F401
 from tests.unit.test_connect_offboard_own_secret import _FakeSM  # noqa: E402
-from tests.unit._chat_removal import removed_by_the_chat, wait_for_chat_removals  # noqa: E402
+from tests.unit._chat_removal import removed_by_the_chat, wait_for_chat_removals, user_confirmed  # noqa: E402
 
 #: How long a test waits on a removal step or job: generous, for a slow,
 #: loaded runner (a passing run never waits it).
@@ -184,7 +184,7 @@ def test_a_chat_retry_of_an_unfinished_default_removal_is_refused(cat, sm, sessi
                                                                    cascade):
     _onboarded_user_pg(cat)
     _failed_default_removal(cat, cascade)
-    res = oa.reset_system(SID)
+    res = user_confirmed(oa.reset_system, SID)
     assert "error" in res and res.get("reason") == "removal_refused", res
     assert "full=false" in res["error"]
     assert sm.deleted == [], "the chat retry scheduled the credentials of a kept registration"
@@ -198,7 +198,7 @@ def test_a_chat_retry_after_a_restart_of_an_unfinished_default_removal_is_refuse
     after a restart), not only from this process's job record."""
     _onboarded_user_pg(cat)
     cat.mark_removal_failed(SID, False)
-    res = oa.reset_system(SID)
+    res = user_confirmed(oa.reset_system, SID)
     assert res.get("reason") == "removal_refused", res
     assert sm.deleted == []
 
@@ -256,7 +256,7 @@ def test_a_chat_removal_is_refused_while_reset_all_runs(cat, sm, session_store, 
     t, out = _in_thread(lambda: asyncio.run(onboard.onboard_reset(None)))
     assert entered.wait(JOB_WAIT)
     try:
-        res = oa.reset_system(SID)
+        res = user_confirmed(oa.reset_system, SID)
     finally:
         release.set()
         t.join(JOB_WAIT)
@@ -270,7 +270,7 @@ def test_reset_all_is_refused_while_a_chat_removal_runs(cat, sm, session_store, 
                                                          monkeypatch):
     _onboarded_user_pg(cat)
     entered, release = _block(monkeypatch, "_run_reset_steps", is_async=True)
-    t, out = _in_thread(lambda: oa.reset_system(SID))
+    t, out = _in_thread(lambda: user_confirmed(oa.reset_system, SID))
     assert entered.wait(JOB_WAIT)
     try:
         with pytest.raises(onboard.HTTPException) as err:
@@ -293,7 +293,7 @@ def test_a_chat_removal_while_a_rest_removal_of_it_runs_starts_nothing(cat, sm, 
         lambda: asyncio.run(onboard.onboard_reset_system(SID, wait=True, full=False)))
     assert entered.wait(JOB_WAIT)
     try:
-        res = oa.reset_system(SID)
+        res = user_confirmed(oa.reset_system, SID)
     finally:
         release.set()
         t.join(JOB_WAIT)
@@ -314,7 +314,7 @@ def test_in_the_onboarding_runtime_the_chat_tool_removes_nothing(cat, sm, sessio
     monkeypatch.setattr(cr, "_fetch_node_config",
                         lambda sid: {"id": sid, "status": "onboarded"} if sid == SID else {})
     monkeypatch.setenv("SYSTEM_ID", "onboarding")
-    res = oa.reset_system(SID)
+    res = user_confirmed(oa.reset_system, SID)
     assert res.get("reason") == "remove_in_app", res
     assert "Remove system" in res["error"] and "Onboard" in res["error"]
     assert cascade.writes == [], "the runtime wrote to the graph"
@@ -332,6 +332,6 @@ def test_the_runtime_never_runs_the_apps_removal(sm, session_store, monkeypatch)
     boom = MagicMock(side_effect=AssertionError("ran"))
     with patch.object(onboard, "start_removal_for_chat", boom), \
             patch.object(oa, "neptune_write", boom):
-        res = oa.reset_system(SID)
+        res = user_confirmed(oa.reset_system, SID)
     assert res.get("reason") == "remove_in_app", res
     boom.assert_not_called()

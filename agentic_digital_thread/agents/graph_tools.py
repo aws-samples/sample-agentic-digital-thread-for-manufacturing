@@ -23,7 +23,7 @@ from . import explore_inactive_joins as _inactive_joins
 from .container_note import NOTE as CONTAINER_NOTE, container_contents
 from .cypher_union_check import dotted_alias, names_property, union_column_mismatch, uses_regex_match
 from .db import GraphQueryError, neptune_query, neptune_query_checked
-from .graph_internal_props import INTERNAL_NODE_PROPERTIES, without_internal_properties
+from .graph_internal_props import SERVER_ONLY_NODE_PROPERTIES, without_server_only_properties
 
 
 def explore_graph(cypher: str) -> str:
@@ -71,10 +71,15 @@ def explore_graph(cypher: str) -> str:
         cypher: openCypher query string.
     """
     refusal = _presubmit_refusal(cypher)
-    if refusal is not None:
-        return refusal
+    return refusal if refusal is not None else _run_read(cypher)
+
+
+def _run_read(cypher: str) -> str:
+    """Run a query that passed the pre-submit checks. Server-only node
+    properties (provisioning state and a System's connection details,
+    ``graph_internal_props``) never reach the model."""
     try:
-        results = without_internal_properties(neptune_query_checked(cypher))
+        results = without_server_only_properties(neptune_query_checked(cypher))
     except GraphQueryError as exc:
         return _rejected_query_result(exc)
     if not results:
@@ -165,7 +170,8 @@ _DOTTED_ALIAS_ERROR = (
 )
 _INTERNAL_PROPERTY_ERROR = (
     "Graph query failed (internal property, not run): {name} is the app's own "
-    "provisioning state, not part of the graph's data. Leave it out of the query."
+    "provisioning or connection state, not part of the graph's data. Leave it "
+    "out of the query."
 )
 
 
@@ -221,7 +227,7 @@ def _presubmit_refusal(cypher: str) -> str | None:
     keyword = _read_only.write_clause(cypher)
     if keyword is not None:
         return _refused_result(_read_only_error(keyword))
-    internal = names_property(cypher, INTERNAL_NODE_PROPERTIES)
+    internal = names_property(cypher, SERVER_ONLY_NODE_PROPERTIES)
     if internal is not None:
         return _refused_result(_INTERNAL_PROPERTY_ERROR.format(name=internal))
     if uses_regex_match(cypher):

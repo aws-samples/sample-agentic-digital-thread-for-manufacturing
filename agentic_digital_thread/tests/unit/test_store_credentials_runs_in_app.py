@@ -52,6 +52,7 @@ import agents.onboard as onboard
 import agents.onboard_agent as oa
 from tests.unit._mcp_tool_filter import client_keeps  # noqa: E402
 import agents.onboard_chat_lifecycle as lifecycle
+import agents.onboard_pending_actions as pa
 from agents.catalog import SystemCatalog
 from agents.config import get_config
 from agents.connection_lock import PROVISION, ConnectionBusyError, connection_lock
@@ -192,7 +193,12 @@ def world(monkeypatch, sessions):  # noqa: F811 - fixture
         return _sys_arn(sid)
     monkeypatch.setattr(oa, "_store_secret", _store)
     monkeypatch.setattr(onboard, "_cfg_backfill_attempted", set())
+    _WORLD[:] = [w]
     return w
+
+
+#: The world of the running test (``_chat_then_form`` checks it wrote nothing).
+_WORLD: list = []
 
 
 def _app(*, is_admin=False, is_integrator=True) -> FastAPI:
@@ -209,11 +215,32 @@ def _app(*, is_admin=False, is_integrator=True) -> FastAPI:
     return app
 
 
+def _chat_then_form(tool, sid: str, credentials: dict) -> dict:
+    """The chat's store as it now goes (security audit 1202, 03/F8): the
+    chat never replaces credentials a system already has stored. Its tool
+    refuses, writing nothing, and the chat shows the secure credential form
+    for the same field names; the user enters the values there. A first
+    store (no stored credentials) is the tool's own answer."""
+    writes_before = (list(_WORLD[0].stored), list(_WORLD[0].node_writes))
+    res = tool(sid, json.dumps(credentials))
+    if res.get("reason") != pa.CREDENTIAL_FORM_REASON:
+        return res
+    assert (_WORLD[0].stored, _WORLD[0].node_writes) == writes_before, "the chat wrote"
+    card = pa.confirmation_event("store_credentials", {"system_id": sid}, res, "sub-user")
+    assert card["event"] == "credential_request", card
+    assert [f["name"] for f in card["data"]["fields"]] == sorted(credentials)
+    assert "new-token" not in json.dumps(card) and "new-token" not in json.dumps(res)
+    resp = TestClient(_app()).post("/api/onboard/credentials",
+                                   json={"system_id": sid, "credentials": credentials})
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
 def _store(via: str, sid: str = SID, credentials: dict | None = None) -> dict:
     """Store credentials the way the chat's tool or the secure form does."""
     credentials = _NEW if credentials is None else credentials
     if via == "chat":
-        return lifecycle.store_credentials(sid, json.dumps(credentials))
+        return _chat_then_form(lifecycle.store_credentials, sid, credentials)
     resp = TestClient(_app()).post("/api/onboard/credentials",
                                    json={"system_id": sid, "credentials": credentials})
     assert resp.status_code == 200, resp.text
@@ -299,7 +326,7 @@ def test_in_a_deployment_the_chat_gets_the_apps_own_store_credentials(monkeypatc
 
 def test_the_chats_store_calls_no_gateway(monkeypatch, world):
     tool = _by_name(_cloud_tools(monkeypatch)[1:])["store_credentials"]
-    assert tool(SID, json.dumps(_NEW))["status"] == "stored"
+    assert _chat_then_form(tool, SID, _NEW)["status"] == "stored"
     assert _Gateway.built and all(g.calls == [] for g in _Gateway.built)
 
 
@@ -642,6 +669,11 @@ def test_an_integrator_or_admin_chat_stores_the_credentials_in_the_app(
     assert resp.status_code == 200, resp.text
     assert "event: done" in resp.text, resp.text
     assert built == [{"user_access_token": "user-token"}]
+    # The system already has stored credentials: the chat replaces nothing
+    # and the user enters the new values in the secure form (audit 03/F8).
+    assert pa.CREDENTIAL_FORM_REASON in resp.text, resp.text
+    assert world.stored == []
+    assert _store("form")["status"] == "stored"
     assert world.stored == [(SID, _NEW)]
     assert world.graph[SID]["secret_arn"] == NEW_ARN
 

@@ -33,6 +33,7 @@ import { shortDisplayName, useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../hooks/useTheme';
 import { setLang, useI18n } from '../../lib/i18n';
 import { SUPPORTED_LANGS } from '../../lib/i18n-lang';
+import { sameOriginPath } from '../../lib/safe-url';
 import './user-menu.css';
 
 export default function UserMenu() {
@@ -85,7 +86,9 @@ export default function UserMenu() {
       const resp = await requestJson<{ status?: string; redirect?: string }>('/api/auth/logout', { method: 'POST' });
       await queryClient.cancelQueries();
       queryClient.clear();
-      window.location.replace(resp?.redirect ?? '/login.html');
+      // Follow the server's redirect only when it is a path on this origin,
+      // so a tampered response cannot send the browser to another site.
+      window.location.replace(sameOriginPath(resp?.redirect, '/login.html'));
     } catch (error) {
       const detail = error instanceof ApiError ? error.detail : error instanceof Error ? error.message : String(error);
       setLogoutError('Sign out failed: ' + detail);
@@ -186,7 +189,7 @@ export default function UserMenu() {
           id="admin-link"
           href="/admin.html"
           target="_blank"
-          rel="noopener"
+          rel="noopener noreferrer"
           className="user-dropdown-item"
           role="menuitem"
           style={{ display: user?.is_admin ? '' : 'none' }}

@@ -41,6 +41,11 @@ from constructs import Construct, IConstruct
 # (see create_demo_password_secret) and read from Secrets Manager at runtime.
 _STABLE_TRIGGER_TOKEN = "cfn-generated"  # nosec B105 - sentinel trigger string, not a credential
 
+#: The adt-app pool's minimum password length (audit 04/#8). The generated
+#: demo password is 16 characters; an override must meet the pool's policy,
+#: or the demo user's password set would fail at deploy time.
+DEMO_PASSWORD_MIN_LENGTH = 12
+
 
 def _password_override(app_or_construct: cdk.App | IConstruct) -> Optional[str]:
     """Return an explicit password override from context, or None.
@@ -49,13 +54,20 @@ def _password_override(app_or_construct: cdk.App | IConstruct) -> Optional[str]:
     1. -c demo_password=<value> (explicit override)
     2. -c highbyte_password=<value> (legacy compat)
     """
-    override: Optional[str] = app_or_construct.node.try_get_context("demo_password")
-    if override:
-        return override
-    legacy: Optional[str] = app_or_construct.node.try_get_context("highbyte_password")
-    if legacy:
-        return legacy
-    return None
+    override: Optional[str] = (app_or_construct.node.try_get_context("demo_password")
+                               or app_or_construct.node.try_get_context("highbyte_password"))
+    if not override:
+        return None
+    if len(override) < DEMO_PASSWORD_MIN_LENGTH:
+        raise ValueError(
+            f"The demo password override must be at least {DEMO_PASSWORD_MIN_LENGTH} "
+            "characters (the adt-app pool's minimum length).")
+    if not (any(c.isupper() for c in override) and any(c.islower() for c in override)
+            and any(c.isdigit() for c in override)):
+        raise ValueError(
+            "The demo password override must contain an upper-case letter, a "
+            "lower-case letter and a digit (the adt-app pool's password policy).")
+    return override
 
 
 def get_demo_password(app_or_construct: cdk.App | IConstruct) -> str:

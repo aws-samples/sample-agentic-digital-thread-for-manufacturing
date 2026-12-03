@@ -62,10 +62,17 @@ def _api_prompts(monkeypatch) -> list:
     return catalog
 
 
+#: The bridge's read tools carry readOnlyHint, as the real bridge registers
+#: them (query_bridge_server._READ_ONLY_TOOLS); submit_query starts a job and
+#: carries none, so discovery leaves it out (audit 1202, 03/F3).
+_READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
+#: The tool names the fake gateway currently serves (set by ``_serve``).
+_SERVED: list = []
 _TOOLS = [
-    {"name": PROMPTS_TOOL, "inputSchema": {"type": "object", "properties": {}}},
+    {"name": PROMPTS_TOOL, "inputSchema": {"type": "object", "properties": {}},
+     "annotations": _READ_ONLY},
     {"name": RESULT_TOOL, "inputSchema": {"type": "object", "properties": {
-        "job_id": {"type": "string"}}, "required": ["job_id"]}},
+        "job_id": {"type": "string"}}, "required": ["job_id"]}, "annotations": _READ_ONLY},
     {"name": SUBMIT_TOOL, "inputSchema": {"type": "object", "properties": {
         "question": {"type": "string"}, "plant": {"type": "string"}},
         "required": ["question"]}},
@@ -104,8 +111,10 @@ def _serve(monkeypatch, catalog: list, answers=None) -> list:
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": rid, "result": {
             "content": [{"type": "text", "text": text}]}})
 
-    tools = list(_TOOLS) + [{"name": n, "inputSchema": {"type": "object", "properties": {}}}
+    tools = list(_TOOLS) + [{"name": n, "inputSchema": {"type": "object", "properties": {}},
+                             "annotations": _READ_ONLY}
                             for n in (answers or {}) if n != PROMPTS_TOOL]
+    _SERVED[:] = [t["name"] for t in tools]
     real_client = httpx.Client
 
     class _Client(real_client):
@@ -119,11 +128,15 @@ def _serve(monkeypatch, catalog: list, answers=None) -> list:
 def _connect_the_real_connector(world) -> None:
     """The real connector for both discovers. The chat's in-process discover
     reads the connection from the System node, which this fixture's system
-    has none of before its first provision; it is given the catalog's URL."""
+    has none of before its first provision; it is given the catalog's URL.
+    The integrator has allowlisted every tool the gateway serves
+    (``allowed_tools``), submit_query included, which carries no
+    readOnlyHint and would otherwise be left out (audit 1202, 03/F3)."""
     url = world.catalog.get(SID)["connection_string"]
 
     def _discover(entry, system_id=""):
-        return REAL_DISCOVER_MCP({**entry, "connection_string":
+        cfg = {**(entry.get("connection_config") or {}), "allowed_tools": list(_SERVED)}
+        return REAL_DISCOVER_MCP({**entry, "connection_config": cfg, "connection_string":
                                   entry.get("connection_string") or url},
                                  system_id=system_id)
     world.mp.setattr(oa, "_discover_mcp", _discover)

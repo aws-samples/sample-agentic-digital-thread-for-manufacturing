@@ -320,3 +320,22 @@ def _isolated_resolved_time_windows():
     yield
     calendar_policy.reset_snapshot()
     time_windows.reset_turn_windows()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_identity_and_system_access():
+    """Two process-wide caches from the security audit 1202 fixes: the
+    per-user Cognito email and group lookups (``auth.cognito``, 60 s) and
+    the per-system required-group map (``system_access``). One test's users
+    or restrictions must never reach another test."""
+    try:
+        from agents import system_access
+        from agents.auth import cognito
+    except Exception:
+        yield
+        return
+    cognito.clear_identity_cache()
+    system_access.configure(None)
+    yield
+    cognito.clear_identity_cache()
+    system_access.configure(None)

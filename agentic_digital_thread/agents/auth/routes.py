@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import logging
 import math
+import os
 import secrets
 import time
 
@@ -155,10 +156,30 @@ class LoginRequest(BaseModel):
     password: str
 
 
+#: Set to "true" on the app task when the deployment allows only the external
+#: identity provider (``--oidc-only on`` without ``--allow-local-login``).
+LOCAL_LOGIN_DISABLED_ENV = "AUTH_LOCAL_LOGIN_DISABLED"
+_LOCAL_LOGIN_DISABLED = "Password sign-in is turned off for this deployment."
+
+
+def local_login_disabled() -> bool:
+    """Whether password sign-in is turned off (audit 1202, 01/F4)."""
+    return os.environ.get(LOCAL_LOGIN_DISABLED_ENV, "").strip().lower() == "true"
+
+
+def _refuse_when_local_login_disabled() -> None:
+    """403 when password sign-in is turned off: before any Cognito call or
+    throttle bookkeeping, with a message that names no user and says
+    nothing about the pool."""
+    if local_login_disabled():
+        raise HTTPException(status_code=403, detail=_LOCAL_LOGIN_DISABLED)
+
+
 @router.post("/login")
 async def login(body: LoginRequest, request: Request, response: Response):
     cfg = get_config()
 
+    _refuse_when_local_login_disabled()
     if not cfg.has_cognito:
         response.set_cookie(SESSION_COOKIE_NAME, _encode_cookie({"username": "dev-user"}), **_COOKIE_OPTS)
         return {"status": "ok", "email": "dev@localhost", "is_admin": True}
@@ -206,8 +227,33 @@ async def login(body: LoginRequest, request: Request, response: Response):
     return {"status": "ok", "email": user.email or body.email, "is_admin": is_admin}
 
 
+def _revoke_refresh_cookie(request: Request) -> None:
+    """Revoke the password-path refresh token (Cognito RevokeToken), so a
+    copy of the refresh cookie stops minting tokens after logout (audit
+    1202, 01/F3). Revoking a refresh token also invalidates the access and
+    id tokens issued from it. Best-effort: a failure is logged and logout
+    still clears the cookies."""
+    if not get_config().has_cognito:
+        return
+    raw = request.cookies.get(_REFRESH_COOKIE)
+    if not raw:
+        return
+    from agents.auth.middleware import AuthMiddleware
+    data = AuthMiddleware._decode_session(raw)
+    token = data.get("refresh_token") if isinstance(data, dict) else None
+    if not token:
+        return
+    try:
+        CognitoAuth().revoke_refresh_token(token)
+    except Exception as exc:  # noqa: BLE001 - best-effort; never block logout
+        logger.warning("Logout: revocation failed with %s; the cookies are deleted anyway",
+                       getattr(exc, "code", None) or type(exc).__name__)
+
+
 @router.post("/logout")
 async def logout(request: Request, response: Response):
+    from agents.offload import offload
+    await offload(_revoke_refresh_cookie, request)
     response.delete_cookie(SESSION_COOKIE_NAME)
     response.delete_cookie(_REFRESH_COOKIE)
     if not edge_session.edge_auth_enabled():

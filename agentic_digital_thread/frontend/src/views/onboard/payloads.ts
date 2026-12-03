@@ -339,7 +339,7 @@ export function buildReconcileBody(systemId: string, runId: string): Record<stri
   return { system_id: systemId, run_id: runId };
 }
 
-// ── Spec upload (POST /api/upload/spec) ──────────────────────────────────────
+// ── OpenAPI spec attachments ─────────────────────────────────────────────────
 
 /** Detect an OpenAPI spec in an attached file: JSON with an `openapi`/`swagger`
  * key, else YAML with a top-level `openapi:`/`swagger:` line (obAttachFile). */
@@ -359,17 +359,6 @@ export function detectOpenApiSpec(text: string): {
     }
   }
   return { isSpec: false, specContent: null };
-}
-
-/** Spec upload body — raw YAML string ⇒ {filename, raw_yaml}; parsed JSON ⇒
- * {filename, content}. */
-export function buildSpecUploadBody(
-  filename: string,
-  specContent: unknown,
-): Record<string, unknown> {
-  return typeof specContent === 'string'
-    ? { filename, raw_yaml: specContent }
-    : { filename, content: specContent };
 }
 
 // ── Admin: scan budget + connection edit ─────────────────────────────────────

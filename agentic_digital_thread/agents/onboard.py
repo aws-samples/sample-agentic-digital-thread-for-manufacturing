@@ -3728,9 +3728,19 @@ def _pg_entry_with_origin(system_id: str) -> tuple:
 
 
 def _pg_connect(dsn: str, hostaddr):
-    """pgdriver connect, pinned to the validated address when there is one
-    (the ``_probe_postgres`` posture); a demo connect is unchanged."""
-    return pgdriver.connect(dsn, hostaddr=hostaddr) if hostaddr else pgdriver.connect(dsn)
+    """pgdriver connect with keyword arguments (``pg_connect_kwargs``: no
+    query-string host, port or file keys; audit 1202, 03/F4), pinned to the
+    validated address when there is one (the ``_probe_postgres`` posture)."""
+    from .connection_resolver import pg_connect_kwargs
+    kwargs = pg_connect_kwargs(dsn)
+    return pgdriver.connect(**kwargs, hostaddr=hostaddr) if hostaddr else pgdriver.connect(**kwargs)
+
+
+def _cr_pg_connect_pinned(dsn: str):
+    """``connection_resolver.pg_connect_pinned`` (keyword arguments pinned to
+    the SSRF-validated address; audit 1202, 03/F4)."""
+    from .connection_resolver import pg_connect_pinned
+    return pg_connect_pinned(dsn)
 
 
 async def _discover_postgres_schema(body, system_id, conn_str, schema, connection_type):
@@ -4447,7 +4457,7 @@ def _build_map_prompt(system_id: str, concepts: str, fields_summary: str,
         f"Available concepts: {concepts}\n"
         f"{new_concept_guidance}"
         f"{MAPPING_DISAMBIGUATION}\n"
-        f"Tables and columns:\n{fields_summary}\n\n"
+        f"Tables and columns:{_fenced_fields_summary(system_id, fields_summary)}\n\n"
         'Return ONLY a JSON array: [{"field": "table.column", "table": "table", '
         '"mappings": [{"concept": "concept-id", "role": "identifier|measure|correlate|derive", "confidence": 0.0-1.0}], '
         '"reasoning": "..."}]\n'
@@ -4481,6 +4491,19 @@ def _build_map_prompt(system_id: str, concepts: str, fields_summary: str,
 # _run_map_job so the weak-batch scorer triggers escalation exactly when a batch
 # would otherwise contribute nothing usable.
 _MAP_CONFIDENCE_FLOOR = 0.4
+
+
+def _fenced_fields_summary(system_id: str, fields_summary: str) -> str:
+    """The map prompt's table and column list, with the sample values read
+    from the system being onboarded, inside the untrusted-data fence
+    (``untrusted_text.render_fenced``): a value in a source row must never
+    read as an instruction to the model (audit 1202, 03/F8)."""
+    from .untrusted_text import render_fenced
+    fenced = render_fenced(
+        fields_summary, f"discover:{system_id}",
+        heading="DISCOVERED TABLES, COLUMNS AND SAMPLE VALUES (read from the source system):",
+        subject="the source system's tables, columns and sample values")
+    return fenced or f"\n{fields_summary}"
 
 
 def _format_samples(raw, max_samples: int = 3, sample_maxlen: int = 40) -> str:
@@ -17101,7 +17124,7 @@ def _verify_pg_reachability(conn_str: str, schema: str) -> tuple[list, int, "str
     if conn_str:
         try:
             validate_identifier(schema)
-            conn = pgdriver.connect(conn_str)
+            conn = _cr_pg_connect_pinned(conn_str)
             try:
                 cur = conn.cursor()
                 try:
@@ -18016,10 +18039,33 @@ class _OnboardStreamCallback:
             self._q.put({'event': 'token', 'data': {'text': data}})
 
 
-def _make_onboard_tool_hook(q):
-    """OnboardToolHook bound to this request's SSE queue — AfterToolCallEvent
-    results route through the pure ``onboard_checkpoint_event`` dispatch
-    (strands imported lazily, matching the rest of this module)."""
+def onboard_tool_events(tool_name, tool_input, result, caller_sub) -> list:
+    """The SSE events one finished chat tool call adds: its checkpoint card,
+    and the user's confirmation card (or the secure credential form) for a
+    tool that waits on the user (``onboard_pending_actions``, audit 1202,
+    03/F8). Pure apart from recording the pending action; the unit lane
+    drives it directly."""
+    from .onboard_pending_actions import confirmation_event
+    events = []
+    checkpoint = onboard_checkpoint_event(tool_name, result)
+    if checkpoint:
+        events.append(checkpoint)
+    try:
+        card = confirmation_event(tool_name, tool_input, _unwrap_tool_result(result),
+                                  caller_sub)
+    except Exception as exc:  # noqa: BLE001 - no card: the action stays undone
+        logger.warning("onboard chat: confirmation card not recorded (%s)", type(exc).__name__)
+        card = None
+    if card:
+        events.append(card)
+    return events
+
+
+def _make_onboard_tool_hook(q, caller_sub=None):
+    """OnboardToolHook bound to this request's SSE queue and its verified
+    caller — AfterToolCallEvent results route through the pure
+    ``onboard_tool_events`` dispatch (strands imported lazily, matching the
+    rest of this module)."""
     from strands.hooks import HookProvider, HookRegistry
     from strands.hooks.events import AfterToolCallEvent
 
@@ -18028,21 +18074,21 @@ def _make_onboard_tool_hook(q):
             registry.add_callback(AfterToolCallEvent, self._on_tool_done)
 
         def _on_tool_done(self, event: AfterToolCallEvent) -> None:
-            evt = onboard_checkpoint_event(
-                event.tool_use.get('name', ''), event.result)
-            if evt:
+            for evt in onboard_tool_events(event.tool_use.get('name', ''),
+                                           event.tool_use.get('input') or {},
+                                           event.result, caller_sub):
                 q.put(evt)
 
     return OnboardToolHook()
 
 
-def _run_onboard_agent(q, user_access_token, message, history, ctx):
+def _run_onboard_agent(q, user_access_token, message, history, ctx, caller_sub=None):
     """Worker-thread body: run the onboarding agent, streaming events onto
     the SSE queue; always terminates the stream with `done` or `error`."""
     try:
         agent = get_onboard_agent(user_access_token=user_access_token)
         agent.callback_handler = _OnboardStreamCallback(q)
-        agent.hooks.add_hook(_make_onboard_tool_hook(q))
+        agent.hooks.add_hook(_make_onboard_tool_hook(q, caller_sub))
         parts = []
         if ctx:
             parts.append(ctx)
@@ -18110,11 +18156,42 @@ async def onboard_chat(body: OnboardChatRequest, request: Request):
     session_context = _onboard_session_context(body)
     thread = _threading.Thread(
         target=_run_onboard_agent,
-        args=(q, user_access_token, body.message, body.history, session_context),
+        args=(q, user_access_token, body.message, body.history, session_context,
+              _caller_sub(request)),
         daemon=True,
     )
     thread.start()
     return StreamingResponse(_onboard_event_stream(q), media_type='text/event-stream')
+
+
+def _caller_sub(request) -> "str | None":
+    """The verified caller's ``sub`` (``request.state.user.user_id``)."""
+    user = getattr(getattr(request, "state", None), "user", None)
+    sub = getattr(user, "user_id", None)
+    return sub if isinstance(sub, str) and sub else None
+
+
+@router.post("/actions/{action_id}/confirm")
+async def onboard_confirm_action(action_id: str, request: Request):
+    """Run a destructive onboarding-chat action the user confirmed on its
+    card (audit 1202, 03/F8). Integrator or Admin (router dependency); only
+    the user the action was recorded for, once, before it expires. No chat
+    tool calls this. 404 unknown/expired/another user's, 409 already used or
+    cancelled. Sync body: ``onboard_pending_actions.confirm``."""
+    from fastapi.responses import JSONResponse
+    from .onboard_pending_actions import confirm
+    status, answer = await offload(confirm, action_id, _caller_sub(request))
+    return JSONResponse(status_code=status, content=answer)
+
+
+@router.post("/actions/{action_id}/cancel")
+async def onboard_cancel_action(action_id: str, request: Request):
+    """Cancel a pending onboarding-chat action (idempotent; audit 1202,
+    03/F8). Sync body: ``onboard_pending_actions.cancel``."""
+    from fastapi.responses import JSONResponse
+    from .onboard_pending_actions import cancel
+    status, answer = await offload(cancel, action_id, _caller_sub(request))
+    return JSONResponse(status_code=status, content=answer)
 
 
 # --------------------------------------------------------------------------- #

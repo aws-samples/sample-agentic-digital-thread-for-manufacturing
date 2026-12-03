@@ -254,6 +254,8 @@ export interface PinnedCard {
   result_video_url?: string;
   last_executed?: string;
   error?: string;
+  /** False when the caller may not refresh it (not the prompt's owner or an admin). */
+  can_refresh?: boolean;
 }
 
 /** SSE 'card_update' event (S3.2 re-derivation ripple). */

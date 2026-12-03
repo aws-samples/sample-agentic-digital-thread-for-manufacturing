@@ -849,7 +849,8 @@ def _rotated_user_pg_secret(non_secret: dict, bound: dict,
     new schema for an unprovisioned registration)."""
     try:
         new_ns, new_secret = parse_pg_registration_dsn(non_secret.get("connection_string", ""))
-        old_ns, _ = parse_pg_registration_dsn(bound.get("connection_string", ""))
+        old_ns, _ = parse_pg_registration_dsn(bound.get("connection_string", ""),
+                                              strict=False)
     except ValueError as exc:
         raise ConnectionTargetError(
             f"a registered PostgreSQL system's connection must be a full connection "
@@ -1778,7 +1779,50 @@ def _dsn_schema(query: str) -> str:
     return ""
 
 
-def parse_pg_registration_dsn(dsn: str) -> tuple[dict, dict]:
+#: The query keys a registration DSN may carry (audit 1202, 03/F4). The
+#: driver (like libpq) also reads host, hostaddr, port, sslkey, passfile, service and more from
+#: the query string, and the query value wins over the authority part, so
+#: any other key could send the connection somewhere the target check never
+#: saw or make the client open local files.
+_PG_DSN_QUERY_KEYS = frozenset({"options", "sslmode"})
+_PG_SSLMODES = frozenset({"disable", "allow", "prefer", "require", "verify-ca", "verify-full"})
+_PG_OPTIONS_SEARCH_PATH_ONLY = re.compile(r"\s*-c\s*search_path\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*")
+
+
+def _strict_dsn_query(query: str) -> "str | None":
+    """The ``sslmode`` of a registration DSN's query string, ``""`` when it
+    sets none. Raises ``ValueError`` (credential-free reason) for any key
+    outside :data:`_PG_DSN_QUERY_KEYS`, a repeated key, an ``options`` that
+    sets anything but one search_path, or an unknown sslmode."""
+    from urllib.parse import parse_qs
+    pairs = parse_qs(query or "", keep_blank_values=True)
+    extra = sorted(k for k in pairs if k not in _PG_DSN_QUERY_KEYS)
+    if extra:
+        raise ValueError("connection string may set only options (search_path) and sslmode; "
+                         f"remove {', '.join(extra)}")
+    if any(len(v) != 1 for v in pairs.values()):
+        raise ValueError("connection string sets the same parameter more than once")
+    options = pairs.get("options", [""])[0]
+    if options and not _PG_OPTIONS_SEARCH_PATH_ONLY.fullmatch(options):
+        raise ValueError("connection string options may set only search_path")
+    sslmode = pairs.get("sslmode", [""])[0]
+    if sslmode and sslmode not in _PG_SSLMODES:
+        raise ValueError("connection string sslmode is not a PostgreSQL sslmode")
+    return sslmode
+
+
+def _rebuilt_pg_dsn(user: str, password: str, host: str, port: int, dbname: str,
+                    schema: str, sslmode: str) -> str:
+    """The registration DSN rebuilt from its checked parts, so what is stored
+    and later connected with holds nothing the checks did not see."""
+    from urllib.parse import quote
+    netloc_host = f"[{host}]" if ":" in host else host
+    query = f"options=-csearch_path%3D{schema}" + (f"&sslmode={sslmode}" if sslmode else "")
+    return (f"postgresql://{quote(user, safe='')}:{quote(password, safe='')}@"
+            f"{netloc_host}:{port}/{quote(dbname, safe='')}?{query}")
+
+
+def parse_pg_registration_dsn(dsn: str, *, strict: bool = True) -> tuple[dict, dict]:
     """Split a user-entered PostgreSQL URI into ``(non_secret, secret)``.
 
     ``non_secret`` = ``{host, port, dbname, schema}`` (``schema`` derived from
@@ -1788,7 +1832,13 @@ def parse_pg_registration_dsn(dsn: str) -> tuple[dict, dict]:
     ``postgres(ql)://user:password@host[:port]/db?options=-csearch_path%3D<schema>``.
     A user and password are REQUIRED (without them the deployment's env
     credentials would be filled in and sent to the user's host).
-    """
+
+    ``strict`` (every write path): the query string may carry only
+    ``options`` (one search_path) and ``sslmode``, and the stored
+    ``connection_string`` is rebuilt from the parsed parts (audit 1202,
+    03/F4). ``strict=False`` only reads a DSN stored before that check; its
+    connections still go through keyword arguments pinned to the validated
+    address (``onboard_agent``, ``onboard``)."""
     from urllib.parse import unquote, urlsplit
     text = str(dsn or "").strip()
     if "://" not in text:
@@ -1808,12 +1858,16 @@ def parse_pg_registration_dsn(dsn: str) -> tuple[dict, dict]:
     dbname = (parts.path or "").lstrip("/")
     if not dbname:
         raise ValueError("connection string must name a database")
+    sslmode = _strict_dsn_query(parts.query) if strict else ""
     schema = _dsn_schema(parts.query)
     if not schema:
         raise ValueError("connection string must set one schema with "
                          "options=-csearch_path%3D<schema>")
     non_secret = {"host": parts.hostname, "port": str(port or 5432),
                   "dbname": dbname, "schema": schema}
+    if strict:
+        text = _rebuilt_pg_dsn(user, password, parts.hostname, port or 5432,
+                               unquote(dbname), schema, sslmode)
     return non_secret, {"connection_string": text, "user": user, "password": password}
 
 
@@ -2039,7 +2093,7 @@ def registered_pg_dsn(system_id: str, entry: dict | None) -> tuple[str, str]:
         raise _unavailable(system_id, "is not bound to this system")
     dsn = str(secret.get("connection_string") or "")
     try:
-        parse_pg_registration_dsn(dsn)
+        parse_pg_registration_dsn(dsn, strict=False)
     except ValueError as exc:
         raise _unavailable(system_id, f"holds an unusable connection string ({exc})") from None
     return dsn, arn
@@ -2047,8 +2101,57 @@ def registered_pg_dsn(system_id: str, entry: dict | None) -> tuple[str, str]:
 
 def pg_params_from_dsn(dsn: str) -> dict:
     """Connect params ``{host, port, dbname, user, password}`` from a PostgreSQL URI —
-    the system agent's ``conn_params`` shape (runtime_app pops exactly these)."""
-    from .pgdriver import parse_dsn
-    parsed = parse_dsn(dsn)
-    return {k: parsed[k] for k in ("host", "port", "dbname", "user", "password")
-            if parsed.get(k)}
+    the system agent's ``conn_params`` shape (runtime_app pops exactly these).
+    Read from the URI's own parts (:func:`pg_connect_kwargs`): a ``host`` or
+    ``port`` in the query string is never used (audit 1202, 03/F4)."""
+    kwargs = pg_connect_kwargs(dsn)
+    return {k: kwargs[k] for k in ("host", "port", "dbname", "user", "password")
+            if kwargs.get(k)}
+
+
+#: The connection keywords :func:`pg_connect_kwargs` may pass to pgdriver.
+_PG_CONNECT_KEYS = ("host", "port", "dbname", "user", "password", "options", "sslmode")
+
+
+def pg_connect_kwargs(dsn: str) -> dict:
+    """pgdriver keyword arguments for a PostgreSQL DSN, so a connect never
+    hands the driver a raw DSN (audit 1202, 03/F4). For a ``postgres(ql)://`` URI:
+    host, port, database, user and password come from the URI's authority
+    and path (the parts the target check reads), and from the query string
+    only an ``options`` that sets nothing but search_path and a known
+    ``sslmode``. Any other query key (``hostaddr``, ``host``, ``port``,
+    ``sslkey``, ``passfile``, ``service``, ...) is dropped. A ``key=value``
+    DSN keeps only those same keywords. Callers add ``hostaddr`` pinned to
+    the validated address."""
+    from urllib.parse import parse_qs, unquote, urlsplit
+    text = str(dsn or "").strip()
+    if "://" not in text:
+        from .pgdriver import parse_dsn
+        parsed = parse_dsn(text)
+        return {k: parsed[k] for k in _PG_CONNECT_KEYS if parsed.get(k)}
+    parts = urlsplit(text)
+    out = {"host": parts.hostname or "", "port": str(parts.port or 5432),
+           "dbname": unquote((parts.path or "").lstrip("/")),
+           "user": unquote(parts.username or ""), "password": unquote(parts.password or "")}
+    query = parse_qs(parts.query or "")
+    schema = _dsn_schema(parts.query)
+    if schema:
+        out["options"] = f"-csearch_path={schema}"
+    sslmode = (query.get("sslmode") or [""])[0]
+    if sslmode in _PG_SSLMODES:
+        out["sslmode"] = sslmode
+    return {k: v for k, v in out.items() if v}
+
+
+def pg_connect_pinned(dsn: str, **extra):
+    """pgdriver connection for ``dsn`` through :func:`pg_connect_kwargs`,
+    pinned (``hostaddr``) to the address the SSRF guard validated, so the
+    socket goes where the check looked and nowhere else."""
+    from . import pgdriver
+
+    from .connection_security import validate_connection_target
+    kwargs = pg_connect_kwargs(dsn)
+    target = dsn if "://" in str(dsn or "") else str(kwargs.get("host") or "")
+    pinned_ip = validate_connection_target(target, connection_type="PostgreSQL")
+    pin = {"hostaddr": pinned_ip} if pinned_ip else {}
+    return pgdriver.connect(**kwargs, **pin, **extra)

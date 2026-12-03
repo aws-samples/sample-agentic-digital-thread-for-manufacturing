@@ -40,6 +40,10 @@ ACCESS_LOG_FORMAT = (
     '"integrationLatency":"$context.integrationLatency"}'
 )
 
+#: Stage throttle (requests per second, steady and burst) on every method.
+STAGE_THROTTLE_RATE = 10
+STAGE_THROTTLE_BURST = 20
+
 # ── Route table ──────────────────────────────────────────────────────────────
 # (path_part, http_method, ALB path). Only the async pair the kiosk MCP
 # server calls (`submit_query`, `get_query_result`): the app admits the
@@ -117,12 +121,20 @@ class QuickApiGatewayStack(Stack):
     def _create_rest_api(self):
         """The regional REST API with a this-account RESOURCE policy.
 
-        The real access control is the METHOD authorizer — AWS_IAM on /iam/*
-        (SigV4 still required on every method). A single-principal Allow here
-        would implicitly DENY IAM-user callers, so the principal stays ``*``
-        and the ``aws:PrincipalAccount`` condition limits callers to IAM
-        principals of this account (the kiosk instance role is one).
+        Every method uses AWS_IAM, so a caller needs SigV4 credentials AND an
+        allow. API Gateway evaluates the caller's IAM policy and this resource
+        policy together: a caller in ANOTHER account needs both to allow, and a
+        caller in THIS account needs either. An Allow on ``Principal: "*"``
+        with no condition would therefore admit every AWS account that grants
+        itself execute-api:Invoke. So the Allow carries an
+        ``aws:PrincipalAccount`` condition naming this account, and an explicit
+        Deny refuses every other account, so a later edit to the Allow cannot
+        reopen cross-account access. Same-account callers (the kiosk instance
+        role, a workshop attendee's role) still need their own IAM grant for
+        execute-api:Invoke. tests/test_quick_stacks.py fails on any
+        unconditioned ``Principal: "*"`` Allow.
         """
+        this_account = {"aws:PrincipalAccount": Aws.ACCOUNT_ID}
         return apigw.CfnRestApi(self, "QuickApi",
             name="adt-quick-mcp",
             endpoint_configuration={"types": ["REGIONAL"]},
@@ -133,7 +145,13 @@ class QuickApiGatewayStack(Stack):
                     "Principal": "*",
                     "Action": "execute-api:Invoke",
                     "Resource": "execute-api:/*",
-                    "Condition": {"StringEquals": {"aws:PrincipalAccount": Aws.ACCOUNT_ID}},
+                    "Condition": {"StringEquals": this_account},
+                }, {
+                    "Effect": "Deny",
+                    "Principal": "*",
+                    "Action": "execute-api:Invoke",
+                    "Resource": "execute-api:/*",
+                    "Condition": {"StringNotEquals": this_account},
                 }],
             })
 
@@ -239,15 +257,21 @@ class QuickApiGatewayStack(Stack):
         # logical id is bumped whenever a method or integration changes. V7:
         # the x-quick-auth header moved from a literal (V6) to the secret's
         # dynamic reference. V8: only the submit and result routes remain.
-        deployment = apigw.CfnDeployment(self, "QuickDeploymentV8", rest_api_id=api.ref)
+        # V9: the resource policy gained the cross-account Deny (a REST API
+        # applies a changed resource policy only on its next deployment).
+        deployment = apigw.CfnDeployment(self, "QuickDeploymentV9", rest_api_id=api.ref)
         for m in methods:
             deployment.add_dependency(m)
         if _sample_hardening.is_workshop(self.node):
-            # A workshop event deploy keeps the stage exactly as rehearsed.
+            # A workshop event deploy gets no access log: the account's API
+            # Gateway CloudWatch role is set only outside the workshop
+            # (stacks/_apigw_log_role.py). Throttling needs no role.
             return apigw.CfnStage(self, "QuickProdStage",
-                rest_api_id=api.ref, deployment_id=deployment.ref, stage_name="prod")
+                rest_api_id=api.ref, deployment_id=deployment.ref, stage_name="prod",
+                method_settings=[self._throttle_settings()])
         stage = apigw.CfnStage(self, "QuickProdStage",
             rest_api_id=api.ref, deployment_id=deployment.ref, stage_name="prod",
+            method_settings=[self._throttle_settings()],
             access_log_setting=apigw.CfnStage.AccessLogSettingProperty(
                 destination_arn=self._access_log_group().log_group_arn,
                 format=ACCESS_LOG_FORMAT,
@@ -255,6 +279,18 @@ class QuickApiGatewayStack(Stack):
         # The account's API Gateway CloudWatch role is owned by ADTNetworkStack
         # (stacks/_apigw_log_role.py), which this stack depends on.
         return stage
+
+    @staticmethod
+    def _throttle_settings() -> apigw.CfnStage.MethodSettingProperty:
+        """Stage-wide throttle on every method (APIG throttling).
+
+        One Quick user submits a question and then polls its result every
+        few seconds, so these limits sit far above real use and only cap a
+        runaway client or a flood of signed calls."""
+        return apigw.CfnStage.MethodSettingProperty(
+            resource_path="/*", http_method="*",
+            throttling_rate_limit=STAGE_THROTTLE_RATE,
+            throttling_burst_limit=STAGE_THROTTLE_BURST)
 
     def _access_log_group(self, construct_id: str = "QuickApiAccessLogs") -> logs.LogGroup:
         """A log group of this stack's own, kept one month."""

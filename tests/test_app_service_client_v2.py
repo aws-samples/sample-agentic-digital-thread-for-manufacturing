@@ -203,7 +203,10 @@ def test_every_gateway_that_lists_clients_lists_the_new_one(assembly):
     new = _client_id(agentcore, _NEW_NAME)
     gateways = _gateways(path)
     assert {"Ref": new} in _allowed(gateways["adt-query-gw"])
-    assert {"Fn::ImportValue": _export_of(agentcore, new)} in _allowed(gateways["adt-onboard-gw"])
+    # The onboarding gateway lists no service client at all (audit 04/#2):
+    # its one caller presents the signed-in user's own token.
+    assert {"Fn::ImportValue": _export_of(agentcore, new)} not in _allowed(
+        gateways["adt-onboard-gw"])
     if name in ("connector", "quick-api"):
         assert {"Ref": new} in _allowed(gateways["adt-quick-gw"])
     if name == "quick-oidc":

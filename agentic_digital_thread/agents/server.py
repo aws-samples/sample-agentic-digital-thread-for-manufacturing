@@ -45,7 +45,7 @@ from .chat_client import get_chat_client
 from .agent_manager import AgentManager, gateway_target_snapshot
 from .runtime_provision_helpers import GatewayTargetUpdateError
 from .db import neptune_query, neptune_query_checked, pg
-from .graph_internal_props import without_internal_properties
+from .graph_internal_props import without_server_only_properties
 from . import joinpath_rule_link as _jp_rule
 from .catalog import catalog
 from .models import AskRequest, UserDefinedMappingRequest, EditMappingRequest
@@ -1970,7 +1970,16 @@ async def lifespan(app: FastAPI):
 
 # ── App ───────────────────────────────────────────────────────────────────────
 
-app = FastAPI(title=COMPANY, lifespan=lifespan)
+def _api_docs_urls() -> dict:
+    """FastAPI's /docs, /redoc and /openapi.json list every route and body
+    schema, admin ones included: served only in local development, never in
+    a deployed app (a Cognito pool configured; audit 1202, 02 hardening)."""
+    if os.environ.get("COGNITO_USER_POOL_ID", "").strip():
+        return {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    return {}
+
+
+app = FastAPI(title=COMPANY, lifespan=lifespan, **_api_docs_urls())
 startup_restore.install(app)   # the 503 refusal answers with its reason
 app.add_middleware(AuthMiddleware)
 
@@ -2123,7 +2132,7 @@ def _graph_view_shape_nodes(nodes_raw):
             continue
         node_ids.add(nid)
         labels = n.get("~labels", [])
-        props = without_internal_properties(n.get("~properties", {}) or {})
+        props = without_server_only_properties(n.get("~properties", {}) or {})
         label_type = labels[0] if labels else "Unknown"
         name = (props.get("name") or props.get("id") or props.get("concept") or
                 props.get("pattern") or props.get("from_system") or label_type)
@@ -2291,17 +2300,23 @@ def neptune_node_neighbors(node_id: str):
 @app.get("/api/neptune/node/{node_id}/neighbors")
 async def neptune_node_neighbors_route(node_id: str):
     """Return all edges and connected nodes for a given node ID. Sync body:
-    ``neptune_node_neighbors``. Operational node properties
-    (``graph_internal_props``) are left out of the answer."""
-    return without_internal_properties(await offload(neptune_node_neighbors, node_id=node_id))
+    ``neptune_node_neighbors``. Operational node properties and a System's
+    connection details (``graph_internal_props``) are left out of the
+    answer."""
+    return without_server_only_properties(await offload(neptune_node_neighbors, node_id=node_id))
+
+
+KG_ANALYZE_MAX_PROPERTY_CHARS = 8000
 
 
 def kg_analyze_node(body: dict) -> dict:
     """AI analysis of a selected knowledge graph node — explains what it is and its role."""
     try:
-        node_type = body.get("node_type", "")
-        node_name = body.get("node_name", "")
-        properties = body.get("properties", "")
+        # Bounded input: this text goes to the model on every click (audit
+        # 1202, 02 hardening). The view sends at most a node's shown props.
+        node_type = str(body.get("node_type", ""))[:100]
+        node_name = str(body.get("node_name", ""))[:200]
+        properties = str(body.get("properties", ""))[:KG_ANALYZE_MAX_PROPERTY_CHARS]
 
         from .db import bedrock_call
         prompt = (
@@ -2875,12 +2890,13 @@ def _ask_sync_cloud(question: str, session_id: str, user_id: str) -> dict:
 
 
 @app.post('/api/ask/sync')
-async def ask_sync(body: AskRequest):
+async def ask_sync(body: AskRequest, request: Request = None):
     """Synchronous query — returns the final answer as JSON (no SSE).
 
     Used by the Quick Lambda proxy which needs a single JSON response
     rather than an SSE stream. Uses AgentCoreChatClient in cloud mode
-    so it goes through the proper runtime path.
+    so it goes through the proper runtime path. The turn runs as the
+    admitted caller; the body's ``user_id`` is ignored (audit 1202, 01/F2).
     """
     question = _prepare_question(body)
     if not question:
@@ -2890,7 +2906,7 @@ async def ask_sync(body: AskRequest):
     import uuid as _uuid
     cfg = get_config()
     session_id = getattr(body, 'session_id', None) or str(_uuid.uuid4())
-    user_id = getattr(body, 'user_id', None) or 'sync-user'
+    user_id = _admitted_principal(request) or 'sync-user'
 
     if cfg.has_runtime:
         # The cloud stream is sync I/O (boto3 invoke + the ADR-0078 metric-layer
@@ -3766,8 +3782,8 @@ def ask_async(body: AskRequest, actor: "str | None" = None,
     for the AWS Quick MCP path where each call must return within 60s but
     the query itself may take 90-120s+. 429 when an async ask is already
     running (ONE concurrent job app-wide — retry shortly). ``actor`` is the
-    VERIFIED delegated subject (ADR-0079): it OVERRIDES the untrusted body
-    ``user_id`` and owns the job; None keeps today's behaviour. ``principal``
+    VERIFIED delegated subject (ADR-0079) and owns the job; the turn runs as
+    it, else as ``principal``, never the body's ``user_id``. ``principal``
     is the admitted caller (``request.state.user``), recorded as ``submitter``;
     the 429 names ``running_job_id`` only when that job is the caller's own
     (``_busy_running_job_id``)."""
@@ -3803,7 +3819,7 @@ def ask_async(body: AskRequest, actor: "str | None" = None,
                     "submitter": principal, "runtime_session_id": runtime_session_id,
                     **_ask_job_owner_fields(actor)}
     session_id = getattr(body, 'session_id', None) or f'async-{job_id}'
-    user_id = actor or getattr(body, 'user_id', None) or 'async-user'
+    user_id = actor or principal or 'async-user'
     logger.info("quick_delegated_identity outcome=%s",
                 "verified" if actor else "absent")
     _start_ask_worker(job_id, question, session_id, user_id, actor, runtime_session_id, now)
@@ -3916,20 +3932,22 @@ def _ask_stream_identity(body: 'AskRequest', request: Request, is_briefing: bool
     /api/ask turn. Pure code motion out of ``ask`` (50-line gate).
 
     D1: persist to AgentCore Memory ONLY for genuine interactive chat — the
-    synthetic ops-briefing requests (the 'briefing' session_id marker) must
-    NOT write to memory. Task 1.2 / ADR-0033: forward the interactive user's
-    adt-app access token to the orchestrator runtime; briefings are synthetic
-    (no per-user token); no session token ⇒ None (field omitted, no
-    fallback). Never logged (R4)."""
+    dashboard's briefing requests (the 'briefing' session_id marker) must
+    NOT write to memory. Task 1.2 / ADR-0033: forward the caller's adt-app
+    access token to the orchestrator runtime on EVERY turn, briefing or not:
+    the marker is a body value, so it may only take things away (memory, a
+    lower admission priority), never pick the gateway principal (audit 1202,
+    02/A6). No session token ⇒ None (field omitted, no fallback). The user
+    id is the admitted caller's, never the body's (01/F2). Never logged
+    (R4)."""
     user = getattr(request.state, "user", None)
-    user_id = (user.user_id if user and hasattr(user, "user_id") else None) \
-        or getattr(body, 'user_id', None) or 'dev-user'
+    user_id = (user.user_id if user and hasattr(user, "user_id") else None) or 'dev-user'
     # Disable-only (T1.7): a body may SUPPRESS memory but never force it on —
     # `write_memory: true` on a briefing session stays suppressed.
     write_memory = (not is_briefing) and (
         getattr(body, 'write_memory', None) is not False)
     from .auth.forwarding import user_access_token_from_session
-    user_access_token = None if is_briefing else user_access_token_from_session(
+    user_access_token = user_access_token_from_session(
         getattr(request.state, "session", None)
     )
     return user, user_id, write_memory, user_access_token
@@ -4634,29 +4652,6 @@ async def _ask_integrity(body: AskRequest, request: Request):
 
 ask = _ask_integrity
 
-
-# ── Upload endpoints ──────────────────────────────────────────────────────────
-
-_uploaded_specs: dict[str, dict] = {}  # in-memory store: ref_id -> spec content
-
-@app.post("/api/upload/spec")
-async def upload_spec(body: dict):
-    """Store an uploaded OpenAPI spec. Returns a reference ID for discovery."""
-    import hashlib, json as _json
-    filename = body.get("filename", "spec.json")
-    content = body.get("content")
-    raw_yaml = body.get("raw_yaml")
-    if raw_yaml and not content:
-        try:
-            import yaml
-            content = yaml.safe_load(raw_yaml)
-        except Exception:
-            content = {"raw": raw_yaml}
-    if not content:
-        return {"error": "No spec content provided"}
-    ref_id = hashlib.sha256(_json.dumps(content, sort_keys=True, default=str).encode()).hexdigest()[:12]
-    _uploaded_specs[ref_id] = {"filename": filename, "content": content}
-    return {"status": "stored", "ref_id": ref_id, "filename": filename}
 
 # ── Router includes ───────────────────────────────────────────────────────────
 
@@ -5551,6 +5546,19 @@ _dashboard_mod.set_agent_manager(_agent_manager)
 # cloud fleet provider from the manager's mode.
 from . import agents_routes as _agents_mod
 _agents_mod.set_agent_manager(_agent_manager)
+
+# Per-system group enforcement on the app's own data routes (audit 1202,
+# 02/A3): the required group is read from each system runtime's
+# SYSTEM_REQUIRED_GROUP, the value the runtime enforces. Local mode has no
+# runtimes, so nothing is restricted there.
+from . import system_access as _system_access
+if _agent_manager.mode == "cloud":
+    _system_access.configure(_system_access.runtime_env_reader(
+        AgentManager._runtime_name,
+        lambda: [str(s["id"]) for s in catalog.get_onboarded() if s.get("id")],
+    ))
+else:
+    _system_access.configure(None)
 
 # Onboard router — imported once onboard.py exists
 try:

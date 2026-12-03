@@ -62,8 +62,9 @@ def user_db(monkeypatch):
         def close(self):
             return None
 
-    def _connect(dsn, **kw):
-        p = parse_dsn(dsn)
+    def _connect(dsn=None, **kw):
+        # Keyword arguments since audit 1202, 03/F4 (never a raw DSN).
+        p = parse_dsn(dsn) if dsn else {k: v for k, v in kw.items() if k != "hostaddr"}
         state["seen"].append(p)
         if (p.get("user") != "lab_reader" or p.get("dbname") != "lims"
                 or p.get("host") not in state["hosts"] or p.get("password") != state["password"]):

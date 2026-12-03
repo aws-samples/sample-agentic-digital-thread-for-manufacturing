@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import hmac
 import json
 import logging
@@ -127,7 +128,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if validated is None:
             return self._unauthorized(request)
         user, session = validated
-        user, is_admin, is_integrator = self._identity_roles(auth, user, session)
+        user, is_admin, is_integrator = self._identity_roles(auth, user)
         if any(path.startswith(p) for p in self.ADMIN_PREFIXES) and not is_admin:
             return JSONResponse({"detail": "Forbidden"}, status_code=403)
         request.state.user = user
@@ -360,22 +361,40 @@ class AuthMiddleware(BaseHTTPMiddleware):
         return user, session
 
     @staticmethod
-    def _identity_roles(auth, user, session):
-        username = session.get("username", "")
-        if not user.email and username and "@" in username:
-            user = UserInfo(user_id=user.user_id, email=username, username=user.username)
+    def _identity_roles(auth, user):
+        """Return ``(user, is_admin, is_integrator)`` for a verified user.
+
+        The group lookup and the user's identity come ONLY from ``user``,
+        the identity ``CognitoAuth.validate_token`` returned for a token whose
+        signature, issuer, ``token_use`` and ``client_id`` it checked. The
+        session's ``username`` is never read here: on the password path it is
+        the unsigned ``adt_session`` cookie, and on the edge path it is the
+        plain ``LastAuthUser`` cookie, so a signed-in user can set it to any
+        value. Same lookup as ``/api/auth/login``.
+        """
         try:
-            lookup = username or user.username or user.email or user.user_id
-            groups = auth.get_user_groups(lookup)
-            return user, auth.is_admin(groups), auth.is_integrator(groups)
+            lookup = user.username or user.email or user.user_id
+            groups = list(auth.get_user_groups(lookup))
         except Exception:
-            return user, False, False
+            # Fail closed: no roles and no groups (per-system group checks,
+            # agents/system_access.py, then refuse every restricted system).
+            return _with_groups(user, []), False, False
+        # The looked-up groups become the user's groups, so the per-system
+        # group check reads the same list the role decision used.
+        return _with_groups(user, groups), auth.is_admin(groups), auth.is_integrator(groups)
 
     @staticmethod
     def _unauthorized(request: Request):
         if request.url.path.startswith("/api/"):
             return JSONResponse({"detail": "Unauthorized"}, status_code=401)
         return RedirectResponse("/login.html", status_code=302)
+
+
+def _with_groups(user, groups: list):
+    """``user`` carrying ``groups`` (a copy for a UserInfo)."""
+    if dataclasses.is_dataclass(user) and not isinstance(user, type):
+        return dataclasses.replace(user, groups=list(groups))
+    return user
 
 
 def get_current_user(request: Request) -> UserInfo:

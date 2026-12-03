@@ -133,7 +133,7 @@ Sanity-check the credentials before touching the Quick console:
 # scope adt-quick/bridge) from the deployed pool, prints the adt-quick-gw MCP
 # URL on stderr and an "Authorization: Bearer ..." header, the same kind of
 # token Quick's connector will present (--json for the raw response)
-AWS_PROFILE=<your-profile> ./scripts/mint-query-token.sh --quick
+AWS_PROFILE=<your-profile> ./scripts/mint-query-token.sh --quick --header
 ```
 
 A token that mints here but is rejected by the gateway means the wrong

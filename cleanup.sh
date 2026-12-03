@@ -512,6 +512,15 @@ for SECRET in $CONN_SECRETS; do
   aws secretsmanager delete-secret --secret-id "$SECRET" --force-delete-without-recovery \
     --region "$REGION" $_PROFILE_FLAG 2>/dev/null || true
 done
+# The retired identity-claim HMAC secret (deploys before audit 04/#4 created it
+# outside CloudFormation; the signing key is now a KMS key in ADTAgentCoreStack,
+# deleted with that stack).
+if aws secretsmanager describe-secret --secret-id "adt/identity-claim-key" \
+     --region "$REGION" $_PROFILE_FLAG > /dev/null 2>&1; then
+  echo "    Deleting secret: adt/identity-claim-key"
+  aws secretsmanager delete-secret --secret-id "adt/identity-claim-key" --force-delete-without-recovery \
+    --region "$REGION" $_PROFILE_FLAG 2>/dev/null || true
+fi
 
 # ── 7. Done ─────────────────────────────────────────────────────────────────
 echo "==> [6/6] Cleanup steps complete."

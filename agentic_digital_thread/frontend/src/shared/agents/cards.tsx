@@ -11,6 +11,7 @@
  * former escAttr helper redundant (deleted — no other consumer). */
 
 import type { AgentInfo, NeptuneStats } from '../../api/types/agents';
+import { safeHref } from '../../lib/safe-url';
 import type { PricingMap, PriceEntry } from './pricing';
 import {
   BEDROCK_PRICING_URL,
@@ -84,18 +85,6 @@ const deepLinkStyle: React.CSSProperties = {
   textDecoration: 'none',
   fontSize: '0.7rem',
 };
-
-/** Allow only http(s): and relative URLs in anchor hrefs — blocks javascript:
- * and other dangerous schemes if a backend payload were ever tampered with. */
-function safeHref(url: string): string | undefined {
-  try {
-    const u = new URL(url, window.location.origin);
-    if (u.protocol === 'http:' || u.protocol === 'https:') return url;
-  } catch {
-    /* unparseable → treat as unsafe */
-  }
-  return undefined;
-}
 
 export function AgentCard({ agent, pricing }: { agent: AgentInfo; pricing: PricingMap }) {
   const statusClass = agent.status === 'READY' ? 'ready' : 'error';
@@ -247,7 +236,7 @@ export function AgentCard({ agent, pricing }: { agent: AgentInfo; pricing: Prici
           <a
             href={safeHref(agent.observability_url) /* nosemgrep */}
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
             style={deepLinkStyle}
             aria-label={`Open CloudWatch GenAI Observability for ${agent.display_name ?? ''}`}
             title="CloudWatch GenAI Observability (AgentCore)"
@@ -260,7 +249,7 @@ export function AgentCard({ agent, pricing }: { agent: AgentInfo; pricing: Prici
             <a
               href={safeHref(agent.logs_url) /* nosemgrep */}
               target="_blank"
-              rel="noopener"
+              rel="noopener noreferrer"
               style={deepLinkStyle}
               aria-label={`Open CloudWatch Logs for ${agent.display_name ?? ''}`}
               title="CloudWatch runtime log group"

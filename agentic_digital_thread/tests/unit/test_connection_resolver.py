@@ -256,19 +256,20 @@ def test_probe_postgres_pins_validated_ip_via_hostaddr():
         def close(self):
             pass
 
-    def _connect(dsn, **kwargs):
-        captured["dsn"] = dsn
+    def _connect(**kwargs):
         captured["kwargs"] = kwargs
         return _FakeConn()
 
-    conn_str = "postgresql://u:p@db.example.com:5432/db"
+    conn_str = "postgresql://u:p@db.example.com:5432/db?hostaddr=169.254.170.2&port=80"
     with _patch_dns({"db.example.com": "10.0.0.7"}), \
             patch("agents.pgdriver.connect", _connect):
         res = cr.probe_connection("erp", {"connection_type": "PostgreSQL",
                                           "connection_string": conn_str})
     assert res["status"] == "pass", res
-    # Original hostname-bearing DSN preserved for TLS/ident...
-    assert captured["dsn"] == conn_str
+    # Original hostname preserved for TLS/ident, from the URI's own parts
+    # (keyword arguments: a query-string port never wins; audit 1202, 03/F4)...
+    assert captured["kwargs"]["host"] == "db.example.com"
+    assert captured["kwargs"]["port"] == "5432"
     # ...while the socket is pinned to the validated IP.
     assert captured["kwargs"].get("hostaddr") == "10.0.0.7", captured
 
@@ -530,7 +531,7 @@ def test_probe_postgres_pass_with_mock():
         def close(self):
             pass
 
-    with _patch_dns(), patch("agents.pgdriver.connect", lambda cs, **kw: _FakeConn()):
+    with _patch_dns(), patch("agents.pgdriver.connect", lambda *a, **kw: _FakeConn()):
         res = cr.probe_connection("erp", {"connection_type": "PostgreSQL",
                                           "connection_string": "postgresql://u:p@10.0.0.5:5432/db"})
     assert res["status"] == "pass", res
@@ -641,7 +642,7 @@ def test_probe_postgres_pre_node_demo_entry_routes_by_entry_schema():
 def test_probe_failure_detail_is_coarse_no_host_ip_port_or_secret():
     """Failure detail returned to the caller is a coarse enum string — no secret,
     no raw host/IP/port (blind-SSRF / port-scan oracle is closed)."""
-    def _boom(cs, **kw):
+    def _boom(*a, **kw):
         raise Exception("connection refused: could not connect to server at "
                         "10.0.0.5 port 5432 (password=supersecret)")
 

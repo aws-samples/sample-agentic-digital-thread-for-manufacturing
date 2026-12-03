@@ -157,7 +157,9 @@ def test_gateway_role_can_invoke_only_the_interceptor(quick_oidc):
             assert resources.count("Fn::GetAtt") == 1
 
 
-def test_interceptor_lambda_reads_only_the_identity_key(quick_oidc):
+def test_interceptor_lambda_may_only_sign_with_the_identity_key(quick_oidc):
+    """Audit 04/#4: the interceptor signs with kms:Sign on the asymmetric
+    identity-claim key and holds no key material (no secret read)."""
     template = _template(quick_oidc, _AGENTCORE)
     fn_id = _interceptor_logical_id(template)
     role_ref = _resources_of_type(template, "AWS::Lambda::Function")[fn_id]["Properties"]["Role"]
@@ -166,23 +168,22 @@ def test_interceptor_lambda_reads_only_the_identity_key(quick_oidc):
                 if {"Ref": role_id} in res["Properties"]["Roles"]]
     statements = [s for p in policies for s in p["Properties"]["PolicyDocument"]["Statement"]]
     assert statements, "interceptor role has no inline policy"
+    (key_id,) = _resources_of_type(template, "AWS::KMS::Key")
     for stmt in statements:
-        assert _as_list(stmt["Action"]) == ["secretsmanager:GetSecretValue"]
-        (resource,) = _as_list(stmt["Resource"])
-        joined = "".join(p if isinstance(p, str) else "" for p in resource["Fn::Join"][1])
-        assert _KEY_PATTERN.search(joined), joined
+        assert _as_list(stmt["Action"]) == ["kms:Sign"]
+        assert stmt["Resource"] == {"Fn::GetAtt": [key_id, "Arn"]}
 
 
 def _task_role_key_grants(template: dict) -> list:
     return [s for s in _all_statements(template)
-            if "identity-claim-key" in _flatten(s.get("Resource"))]
+            if "IdentityClaimKey" in _flatten(s.get("Resource"))]
 
 
-def test_task_role_reads_the_key_only_in_oidc_mode(quick_cognito, quick_oidc):
+def test_task_role_uses_the_key_only_in_oidc_mode(quick_cognito, quick_oidc):
     assert _task_role_key_grants(_template(quick_cognito, _COMPUTE)) == []
     grants = _task_role_key_grants(_template(quick_oidc, _COMPUTE))
     assert len(grants) == 1
-    assert _as_list(grants[0]["Action"]) == ["secretsmanager:GetSecretValue"]
+    assert sorted(_as_list(grants[0]["Action"])) == ["kms:GetPublicKey", "kms:Sign"]
 
 
 #: Spelled literally: the app reads the key only when its task carries this.

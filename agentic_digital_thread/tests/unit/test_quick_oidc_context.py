@@ -106,9 +106,10 @@ def test_the_audience_must_be_an_https_gateway_url_with_mcp(bad):
         resolve_quick_oidc(DISCOVERY, bad, quick_api_enabled=True)
 
 
-def test_stack_side_key_name_matches_the_claim_module():
-    from agents.auth.identity_claim import IDENTITY_CLAIM_SECRET_NAME
-    assert qga.IDENTITY_CLAIM_SECRET_NAME == IDENTITY_CLAIM_SECRET_NAME
+def test_stack_side_key_alias_matches_the_claim_module():
+    from agents.auth.identity_claim import IDENTITY_CLAIM_KEY_ALIAS
+    from stacks._identity_claim_key import IDENTITY_CLAIM_KEY_ALIAS as STACK_ALIAS
+    assert STACK_ALIAS == IDENTITY_CLAIM_KEY_ALIAS
 
 
 def test_stack_side_key_readable_flag_matches_the_app_reader():

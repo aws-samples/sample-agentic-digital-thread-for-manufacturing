@@ -19,8 +19,9 @@ transports here close the gap for every request they send:
 * the clients built here never follow redirects, and a redirect a caller
   follows by hand passes through the same check.
 
-Plain ``http`` stays allowed (an internal load balancer target); any other
-scheme is refused. Each original host gets its own connection pool, because a
+Plain ``http`` stays allowed only to an in-VPC (RFC1918) address, such as an
+internal load balancer target (the built-in HighByte hub); any other scheme
+is refused. Each original host gets its own connection pool, because a
 pooled TLS connection keeps the SNI name it was opened with. When the
 connection to the first validated address fails (refused or timed out), the
 next validated address is tried, as a connect by name would; a failure after
@@ -52,6 +53,13 @@ def _is_ip_literal(host: str) -> bool:
     return True
 
 
+def _in_vpc(ip: str) -> bool:
+    """A private (RFC1918) or loopback address. Loopback only gets this far
+    outside a deployed app (``connection_security.deployed_rules``)."""
+    from .connection_security import _is_local_address
+    return _is_local_address(ipaddress.ip_address(ip))
+
+
 def _origin(url: httpx.URL) -> tuple[str, str, int]:
     """``(scheme, host, port)`` of the original URL, the pool key."""
     return url.scheme, url.raw_host.decode("ascii").lower(), url.port or _DEFAULT_PORTS.get(url.scheme, 0)
@@ -69,6 +77,12 @@ def pin_request(request: httpx.Request, connection_type: str) -> list[str]:
     port = url.port or _DEFAULT_PORTS[url.scheme]
     target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     ips = validated_addresses(target, connection_type=connection_type)
+    if url.scheme == "http" and not all(_in_vpc(ip) for ip in ips):
+        # Plain http carries the credential in clear: only to an in-VPC
+        # address (the built-in HighByte hub's internal load balancer is the
+        # shipped connector that needs it), never across the internet
+        # (audit 1202, 03/F5).
+        raise ConnectionTargetError("plain http is allowed only to an in-VPC address")
     if _is_ip_literal(host):
         return [host]
     if "host" not in request.headers:  # httpx sets it from the URL; keep it original

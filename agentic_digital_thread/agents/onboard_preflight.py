@@ -384,11 +384,8 @@ def _pg_login_check(conn, schema: str) -> tuple:
 def _pg_connect(conn_str: str):
     """A PostgreSQL connection pinned to the SSRF-validated IP (the
     ``_probe_postgres`` posture)."""
-    from . import pgdriver
-    from .connection_security import validate_connection_target
-    pinned_ip = validate_connection_target(conn_str, connection_type="PostgreSQL")
-    return pgdriver.connect(conn_str, hostaddr=pinned_ip) if pinned_ip \
-        else pgdriver.connect(conn_str)
+    from .connection_resolver import pg_connect_pinned
+    return pg_connect_pinned(conn_str)
 
 
 def check_registered_pg_login(conn_str: str, schema: str) -> tuple:

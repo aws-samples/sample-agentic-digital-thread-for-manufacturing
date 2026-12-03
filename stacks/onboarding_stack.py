@@ -74,6 +74,11 @@ ONBOARDING_SYSTEM_ID = "onboarding"
 # system-agent targets request via agent_manager.
 M2M_OUTBOUND_SCOPES = ["mcp/tools.read", "mcp/tools.execute"]
 
+#: The adt-app pool groups whose members may call the onboarding gateway:
+#: the same pair agents/auth/cognito.py::is_integrator admits (pinned by
+#: tests/test_onboarding_runtime_stack.py).
+ONBOARDING_GATEWAY_GROUPS = ("integrator", "Admin")
+
 # NOTE (Cedar not attached): the onboarding gateway is CUSTOM_JWT with NO
 # declarative Cedar policy engine. A declarative-in-stack Cedar layer is not
 # possible pre-target-registration — AgentCore rejects a permit-all baseline as
@@ -229,6 +234,13 @@ class OnboardingStack(Stack):
         # every skip in its rule set as a finding (stacks/_checkov_skips.py),
         # and the ENI and log writes above are scoped to the account.
         self._grant_runtime_image_pull()
+        # ADTComputeStack attaches the demo database secret read to this role
+        # only on profiles with a demo database (audit 04/#5), so it imports
+        # the role's name on some profiles and not others. Exporting the name
+        # in every profile keeps a profile change (seed to base, say) from
+        # deleting an export the deployed compute stack still imports. The
+        # export name is the one CDK gives that import.
+        self.export_value(self.runtime_role.role_name)
 
     def _runtime_agent_model_statements(self) -> list[iam.PolicyStatement]:
         """The configured system-agent model (the Admin > Settings save):
@@ -288,24 +300,15 @@ class OnboardingStack(Stack):
                 ],
                 resources=["*"],
             ),
-            # READ-ONLY on the CDK-generated demo DB owner secrets. The
-            # onboarding runtime's discover tool resolves records-first
-            # connections (onboard_agent.discover →
-            # connection_resolver.resolve_connection → _discover_postgres
-            # fetches the node's secret_arn). Demo SQL System nodes point
-            # at the seed-DB secret ("AdtDbSecret…", capital A) or the ERP
-            # owner secret ("DatabaseSecret…"); IAM matching is case-sensitive,
-            # so adt/* above does not cover them. Kept as a SEPARATE
-            # statement so the write actions above are never granted on
-            # owner secrets. Secret objects are deliberately not imported
-            # (ADR-0030: demo stacks stay removable on a flag-less deploy).
-            iam.PolicyStatement(
-                actions=["secretsmanager:GetSecretValue"],
-                resources=[
-                    f"arn:aws:secretsmanager:{region}:{account}:secret:AdtDbSecret*",
-                    f"arn:aws:secretsmanager:{region}:{account}:secret:DatabaseSecret*",
-                ],
-            ),
+            # No demo database secret here. The discover tool resolves a
+            # demo SQL System node's secret_arn, which points at the seed or
+            # ERP owner secret; that read is granted by exact ARN, only on
+            # deployments that have the database, from ADTComputeStack
+            # (ADTComputeStack._grant_onboarding_demo_db_secret_reads). Never
+            # a name wildcard such as AdtDbSecret* or DatabaseSecret*: the
+            # second is CDK's generated prefix for any construct named
+            # DatabaseSecret, so in a shared account it matched other
+            # applications' database secrets (audit 04/#5).
         ]
 
     def _runtime_graph_statements(self) -> list[iam.PolicyStatement]:
@@ -462,23 +465,48 @@ class OnboardingStack(Stack):
         )
 
     def _gateway_allowed_clients(self) -> list[str]:
-        """CUSTOM_JWT allowed_clients on the single adt-app issuer.
+        """CUSTOM_JWT allowed_clients on the single adt-app issuer: the
+        clients that sign a PERSON in, and nothing else.
 
-        BOTH the interactive login client (adt-app-client) and the service
-        client (adt-app-service-v2) must be allowed or those callers are
-        rejected (R-E); never the retired adt-app-service (ADR-0071 amendment
-        2026-11-07). Under edge auth (ADR-0070) the signed-in user's bearer is minted
-        by the EDGE client (owned by ADTAgentCoreStack) and forwarded per
-        ADR-0049 — the in-app onboarding agent presents it here too. Off ⇒
-        absent, keeping the template byte-identical.
+        The one caller of this gateway is the in-app onboarding agent
+        (agents/onboard_agent._get_onboard_tools), which presents the signed-in
+        integrator's or Admin's own access token and refuses to run without
+        one. That token comes from the login client (adt-app-client) or,
+        under edge auth (ADR-0070), from the edge client owned by
+        ADTAgentCoreStack. No caller presents a service (client-credentials)
+        token here, so the service client is not listed (audit 04/#2): a
+        holder of a service secret cannot reach the onboarding tools.
+        Never the retired adt-app-service (ADR-0071 amendment 2026-11-07).
         """
-        clients = [
-            self.agentcore.adt_app_client.user_pool_client_id,
-            self.agentcore.adt_service_client.user_pool_client_id,
-        ]
+        clients = [self.agentcore.adt_app_client.user_pool_client_id]
         if self.agentcore.edge_auth_client is not None:
             clients.append(self.agentcore.edge_auth_client.user_pool_client_id)
         return clients
+
+    @staticmethod
+    def _gateway_required_groups() -> list[agentcore.CfnGateway.CustomClaimValidationTypeProperty]:
+        """Require ``cognito:groups`` to contain integrator or Admin.
+
+        The same rule the app applies to every /api/onboard/* route
+        (onboard.require_onboard_access, auth/cognito.is_integrator), now
+        enforced by the gateway too, so a pool user outside those groups
+        (an analyst) cannot call the onboarding tools with their own token.
+        Cognito puts the user's groups in the access token as the
+        cognito:groups array; a user with no group has no such claim and is
+        refused. Group changes reach the token at its next refresh (the app
+        refreshes about hourly). Not allowed_scopes: the login client's
+        USER_PASSWORD_AUTH tokens carry no resource-server scope, so a scope
+        rule would refuse every interactive user (verify-1-4-5.md).
+        """
+        return [agentcore.CfnGateway.CustomClaimValidationTypeProperty(
+            inbound_token_claim_name="cognito:groups",
+            inbound_token_claim_value_type="STRING_ARRAY",
+            authorizing_claim_match_value=agentcore.CfnGateway.AuthorizingClaimMatchValueTypeProperty(
+                claim_match_operator="CONTAINS_ANY",
+                claim_match_value=agentcore.CfnGateway.ClaimMatchValueTypeProperty(
+                    match_value_string_list=list(ONBOARDING_GATEWAY_GROUPS)),
+            ),
+        )]
 
     def _create_gateway(self) -> None:
         """A SEPARATE onboarding gateway: CUSTOM_JWT(adt-app) (Cedar deferred to
@@ -509,10 +537,10 @@ class OnboardingStack(Stack):
             authorizer_configuration=agentcore.CfnGateway.AuthorizerConfigurationProperty(
                 custom_jwt_authorizer=agentcore.CfnGateway.CustomJWTAuthorizerConfigurationProperty(
                     discovery_url=self.agentcore.adt_app_discovery_url,
-                    # Single-issuer (adt-app): BOTH the interactive login client
-                    # (adt-app-client) and the service client (adt-app-service-v2)
-                    # must be allowed or those callers are rejected (R-E).
+                    # Single issuer (adt-app): the person-sign-in clients only,
+                    # and only for a user in the integrator or Admin group.
                     allowed_clients=self._gateway_allowed_clients(),
+                    custom_claims=self._gateway_required_groups(),
                 ),
             ),
             protocol_configuration=agentcore.CfnGateway.GatewayProtocolConfigurationProperty(
@@ -537,8 +565,9 @@ class OnboardingStack(Stack):
         #
         # What protects onboarding today, with no policy engine attached: the
         # app's integrator/Admin Cognito-group check on every /api/onboard/*
-        # route (onboard.require_onboard_access), and the tool set the target
-        # serves. The onboarding runtime exports only the read/explore tools
+        # route (onboard.require_onboard_access), the same group rule on this
+        # gateway's authorizer (_gateway_required_groups), which admits only
+        # the person-sign-in clients, and the tool set the target serves. The onboarding runtime exports only the read/explore tools
         # (onboarding_runtime_server.RUNTIME_TOOLS, which drops
         # onboard_chat_lifecycle.NOT_ON_GATEWAY); provision, reset, connect and
         # credential storage run in the app, behind that check.

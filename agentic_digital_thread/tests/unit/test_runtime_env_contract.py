@@ -206,7 +206,10 @@ def test_onboarding_golden_parity(workshop):
                  onboarding_sessions_table=_FIXTURE["ONB_TABLE"]))
     assert _REMOVED_ONB_KEY not in built
     assert {k: built[k] for k in legacy} == legacy  # legacy keys preserved
-    assert set(built) - set(legacy) == {"GRAPH_IDENTIFIER", "BEDROCK_MODEL"}
+    # ADT_DENY_LOCAL_TARGETS: audit 1202 03/F5, deployed connector-target rules.
+    assert set(built) - set(legacy) == {"GRAPH_IDENTIFIER", "BEDROCK_MODEL",
+                                        "ADT_DENY_LOCAL_TARGETS"}
+    assert built["ADT_DENY_LOCAL_TARGETS"] == "true"
     assert built["GRAPH_IDENTIFIER"] == _FIXTURE["GRAPH_ID"]
     assert built["BEDROCK_MODEL"] == default_bedrock_model(_FIXTURE["REGION"])
 
@@ -278,7 +281,8 @@ def test_onboarding_empty_cfn_output_corner_is_a_decided_value_change():
     assert legacy["ONBOARDING_SESSIONS_TABLE"] == ""
     assert built["ONBOARDING_SESSIONS_TABLE"] == ONBOARDING_SESSIONS_TABLE_DEFAULT
     diff = {k for k in set(legacy) | set(built) if legacy.get(k) != built.get(k)}
-    assert diff == {"ONBOARDING_SESSIONS_TABLE", "GRAPH_IDENTIFIER", "BEDROCK_MODEL"}
+    assert diff == {"ONBOARDING_SESSIONS_TABLE", "GRAPH_IDENTIFIER", "BEDROCK_MODEL",
+                    "ADT_DENY_LOCAL_TARGETS"}
 
 
 # --------------------------------------------------------------------------- #
@@ -317,6 +321,7 @@ def test_system_role_matches_legacy_in_app_spelling(monkeypatch):
         "DATASET_REF_BUCKET": "stream-bucket",  # legacy STREAM_CAPTURE fallback
         "ONBOARDING_SESSIONS_TABLE": ONBOARDING_SESSIONS_TABLE_DEFAULT,
         "ADT_SYSTEM_GUIDANCE_TABLE": SYSTEM_GUIDANCE_TABLE_DEFAULT,
+        "ADT_DENY_LOCAL_TARGETS": "true",  # audit 1202 03/F5
     }
 
 

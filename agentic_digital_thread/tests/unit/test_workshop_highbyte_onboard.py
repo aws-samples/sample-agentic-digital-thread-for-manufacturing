@@ -266,8 +266,12 @@ def test_discover_mcp_opens_a_fresh_session_per_operation(monkeypatch):
     import httpx
     from agents import onboard_agent
 
-    tools = [{"name": "tool_a", "inputSchema": {"type": "object", "properties": {}}},
-             {"name": "tool_b", "inputSchema": {"type": "object", "properties": {}}}]
+    # Read-only tools: discovery samples only those (audit 1202, 03/F3).
+    read_only = {"readOnlyHint": True}
+    tools = [{"name": "tool_a", "inputSchema": {"type": "object", "properties": {}},
+              "annotations": read_only},
+             {"name": "tool_b", "inputSchema": {"type": "object", "properties": {}},
+              "annotations": read_only}]
     clients: list = []
 
     def _handle(request):

@@ -70,8 +70,27 @@ def test_no_account_resource_and_no_setter_of_its_own(logged):
     assert _of_type(logged, "AWS::Lambda::Function") == {}
 
 
-def test_workshop_stage_is_unchanged(workshop):
+def test_workshop_stage_has_no_access_log(workshop):
     (stage,) = _of_type(workshop, "AWS::ApiGateway::Stage").values()
     assert "AccessLogSetting" not in stage["Properties"]
     assert _of_type(workshop, "AWS::Logs::LogGroup") == {}
     assert _of_type(workshop, "AWS::CloudFormation::CustomResource") == {}
+
+
+@pytest.mark.parametrize("profile", ["logged", "workshop"])
+def test_every_stage_is_throttled(profile, request):
+    """Audit 04/#1: the stage throttles every method, workshop or not
+    (throttling needs no account-level role)."""
+    (stage,) = _of_type(request.getfixturevalue(profile), "AWS::ApiGateway::Stage").values()
+    (setting,) = stage["Properties"]["MethodSettings"]
+    assert (setting["ResourcePath"], setting["HttpMethod"]) == ("/*", "*")
+    assert setting["ThrottlingRateLimit"] > 0 and setting["ThrottlingBurstLimit"] > 0
+
+
+@pytest.mark.parametrize("profile", ["logged", "workshop"])
+def test_resource_policy_denies_other_accounts(profile, request):
+    (api,) = _of_type(request.getfixturevalue(profile), "AWS::ApiGateway::RestApi").values()
+    effects = [(s["Effect"], s["Condition"]) for s in api["Properties"]["Policy"]["Statement"]]
+    this_account = {"aws:PrincipalAccount": {"Ref": "AWS::AccountId"}}
+    assert effects == [("Allow", {"StringEquals": this_account}),
+                       ("Deny", {"StringNotEquals": this_account})]

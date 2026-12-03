@@ -20,6 +20,7 @@
 #               [--oidc-issuer <https-url> --oidc-client-id <id> --oidc-secret-arn <arn> [--oidc-name <ProviderName>]]
 #                                        # optional external OIDC identity provider on every hosted UI (sticky; see docs/deployment.md)
 #               [--oidc-only on|off]     # make that provider the ONLY sign-in on every edge client (no local Cognito form; sticky)
+#               [--allow-local-login on|off]  # with --oidc-only on: keep the app's local password sign-in and the ADT demo user (CLI/smoke lanes; sticky; default off)
 #               [--quick-oidc-discovery <https-url> --quick-oidc-audience <QuickGatewayUrl>[,<url>...]]
 #                                        # Quick gateway accepts delegated user tokens from an external OIDC IdP (needs --quick-api or --quick-connector; sticky; ADR-0079)
 #               [--query-mode agent|orchestrator]        # how cross-system SQL is composed (sticky; default agent — ADR-0038)
@@ -52,7 +53,11 @@
 # those parameters. --oidc-only on removes the local Cognito directory from
 # every edge client so the hosted-UI chooser is skipped and an unauthenticated
 # browser is sent straight to the external provider (sticky, SSM
-# /adt/oidc-only). Details + redirect-URI derivation: docs/deployment.md.
+# /adt/oidc-only). With --oidc-only on the app's own password sign-in is off
+# too: no ADT demo user, no password flow on the adt-app login client, and
+# POST /api/auth/login answers 403. --allow-local-login on keeps it (the CLI
+# eval and smoke lanes sign in that way; sticky, SSM /adt/allow-local-login).
+# Details + redirect-URI derivation: docs/deployment.md.
 #
 # Without --highbyte, the HighByte OPC UA stack is skipped. With --highbyte, the stack
 # deploys and runs the public highbyte/intelligence-hub image from Docker Hub. The
@@ -202,6 +207,7 @@ OIDC_CLIENT_ID=""
 OIDC_SECRET_ARN=""
 OIDC_NAME=""
 OIDC_ONLY_MODE=""   # --oidc-only on|off: external provider as the SOLE sign-in on every edge client (sticky)
+ALLOW_LOCAL_LOGIN_MODE=""  # --allow-local-login on|off: keep local password sign-in under --oidc-only (sticky)
 # Delegated user tokens on the dedicated Quick gateway (ADR-0079): the external
 # OIDC identity provider's discovery URL + the audience (= the QuickGatewayUrl
 # output, incl. /mcp). Both together; sticky via SSM /adt/quick-oidc-*.
@@ -241,9 +247,10 @@ while [[ $# -gt 0 ]]; do
     --oidc-secret-arn) OIDC_SECRET_ARN="$2"; shift 2 ;;
     --oidc-name) OIDC_NAME="$2"; shift 2 ;;
     --oidc-only) OIDC_ONLY_MODE="$2"; shift 2 ;;
+    --allow-local-login) ALLOW_LOCAL_LOGIN_MODE="$2"; shift 2 ;;
     --quick-oidc-discovery) QUICK_OIDC_DISCOVERY="$2"; shift 2 ;;
     --quick-oidc-audience) QUICK_OIDC_AUDIENCE="$2"; shift 2 ;;
-    *) echo "Usage: ./deploy.sh [--profile <p>] [--region <r>] [--seed] [--simulator] [--highbyte] [--accept-highbyte-eula] [--highbyte-sitewise-pipeline enabled|disabled] [--opcua] [--sfc] [--observability] [--quick-api] [--quick-connector] [--edge-auth on|off] [--query-mode agent|orchestrator] [--integrity-mode annotate|enforce] [--auto-accept off|on] [--cross-account-role <arn>[,<arn>...]|convention] [--domain <fqdn> --hosted-zone-id <id> --hosted-zone-name <zone>] [--oidc-issuer <https-url> --oidc-client-id <id> --oidc-secret-arn <arn> [--oidc-name <ProviderName>]] [--oidc-only on|off] [--quick-oidc-discovery <https-url> --quick-oidc-audience <QuickGatewayUrl>]"; exit 1 ;;
+    *) echo "Usage: ./deploy.sh [--profile <p>] [--region <r>] [--seed] [--simulator] [--highbyte] [--accept-highbyte-eula] [--highbyte-sitewise-pipeline enabled|disabled] [--opcua] [--sfc] [--observability] [--quick-api] [--quick-connector] [--edge-auth on|off] [--query-mode agent|orchestrator] [--integrity-mode annotate|enforce] [--auto-accept off|on] [--cross-account-role <arn>[,<arn>...]|convention] [--domain <fqdn> --hosted-zone-id <id> --hosted-zone-name <zone>] [--oidc-issuer <https-url> --oidc-client-id <id> --oidc-secret-arn <arn> [--oidc-name <ProviderName>]] [--oidc-only on|off] [--allow-local-login on|off] [--quick-oidc-discovery <https-url> --quick-oidc-audience <QuickGatewayUrl>]"; exit 1 ;;
   esac
 done
 # Propagate the query mode to (a) the ECS app via CDK context (agent_manager reads it
@@ -837,6 +844,21 @@ if [[ -n "$OIDC_ONLY_MODE" ]]; then
   aws ssm put-parameter --name "/adt/oidc-only" --value "$OIDC_ONLY_VALUE" \
     --type "String" --overwrite --region "$REGION" $_AWS_PROFILE_FLAG > /dev/null
   echo "==> External OIDC provider is the ONLY sign-in on every edge client: $OIDC_ONLY_MODE (persisted sticky in SSM /adt/oidc-only)."
+fi
+# --allow-local-login on|off (audit 01/F4): only matters with --oidc-only on,
+# where the app's local password sign-in is OFF by default (app.py). "on" keeps
+# POST /api/auth/login, the adt-app-client password flow and the ADT demo user
+# for the CLI eval and smoke lanes. Sticky via SSM /adt/allow-local-login.
+if [[ -n "$ALLOW_LOCAL_LOGIN_MODE" ]]; then
+  case "$ALLOW_LOCAL_LOGIN_MODE" in
+    on)  ALLOW_LOCAL_LOGIN_VALUE="true" ;;
+    off) ALLOW_LOCAL_LOGIN_VALUE="false" ;;
+    *) echo "ERROR: --allow-local-login takes 'on' or 'off' (got '$ALLOW_LOCAL_LOGIN_MODE')." >&2; exit 1 ;;
+  esac
+  _OIDC_CDK_FLAGS+=" -c allow_local_login=$ALLOW_LOCAL_LOGIN_VALUE"
+  aws ssm put-parameter --name "/adt/allow-local-login" --value "$ALLOW_LOCAL_LOGIN_VALUE" \
+    --type "String" --overwrite --region "$REGION" $_AWS_PROFILE_FLAG > /dev/null
+  echo "==> Local password sign-in under --oidc-only: $ALLOW_LOCAL_LOGIN_MODE (persisted sticky in SSM /adt/allow-local-login)."
 fi
 
 # ── Sticky query mode + cross-account data role ──────────────────────────────
@@ -1494,41 +1516,39 @@ echo "==> [2/4] Neptune core concepts: seeded in-VPC by the app on startup (no h
 # imperative sync step is needed here.
 
 # ── 2b-idc. Identity-claim signing secret (ADR-0049, Wave I2) ────────────────
-# Shared HMAC key for the app-signed user-identity claim the orchestrator
-# attaches to gateway tool calls on INTERACTIVE turns (reserved arg
-# `_adt_identity`; system agents verify + pop it). Idempotent describe-first:
-# create ONCE with a generated value, never rotate here (rotation = manual
-# put-secret-value + runtime restarts). Readable by the AgentCore runtime role's
-# existing `adt*` GetSecretValue grant (stacks/agentcore_stack.py).
-# Non-fatal: on failure we WARN and continue — the claim plumbing degrades to
-# attach-nothing/allow-all, never blocks a deploy. The key value is generated
-# in-process, piped over stdin, and never echoed.
+# The orchestrator signs the user-identity claim it attaches to gateway tool
+# calls on INTERACTIVE turns (reserved arg `_adt_identity`) with an
+# ECC_NIST_P256 KMS key that CDK owns (ADTAgentCoreStack IdentityClaimKey;
+# asymmetric since audit 04/#4). Only the orchestrator's own role may
+# kms:Sign; the system agents verify with the key's public half
+# (kms:GetPublicKey), so no runtime that verifies can mint. The runtimes get
+# the key ARN through SYSTEM_IDENTITY_CLAIM_SECRET_ARN (the env name the
+# runtime contract has always used). The shared HMAC secret
+# adt/identity-claim-key that earlier deploys created is read by no role any
+# more; it is scheduled for deletion here (7-day recovery window).
 # NOTE: SYSTEM_REQUIRED_GROUP (the per-system enforcement hook) is a PER-SYSTEM
 # operator choice — deliberately set NOWHERE by this script.
 echo ""
-echo "==> [2b-idc] Ensuring identity-claim signing secret (ADR-0049)..."
-IDENTITY_CLAIM_SECRET_NAME="adt/identity-claim-key"
-IDENTITY_CLAIM_SECRET_ARN=$(aws secretsmanager describe-secret \
-  --secret-id "$IDENTITY_CLAIM_SECRET_NAME" --region "$REGION" $_AWS_PROFILE_FLAG \
-  --query ARN --output text 2>/dev/null || echo "")
-if [ -n "$IDENTITY_CLAIM_SECRET_ARN" ] && [ "$IDENTITY_CLAIM_SECRET_ARN" != "None" ]; then
-  echo "    Identity-claim secret exists: $IDENTITY_CLAIM_SECRET_ARN"
-else
-  IDENTITY_CLAIM_SECRET_ARN=$(python3 -c "import secrets; print(secrets.token_urlsafe(48))" | \
-    aws secretsmanager create-secret --name "$IDENTITY_CLAIM_SECRET_NAME" \
-      --description "ADT app-signed user-identity claim HMAC key (ADR-0049)" \
-      --secret-string file:///dev/stdin --region "$REGION" $_AWS_PROFILE_FLAG \
-      --query ARN --output text 2>/dev/null || echo "")
-  if [ -n "$IDENTITY_CLAIM_SECRET_ARN" ] && [ "$IDENTITY_CLAIM_SECRET_ARN" != "None" ]; then
-    echo "    ✅ Identity-claim secret created: $IDENTITY_CLAIM_SECRET_ARN"
+echo "==> [2b-idc] Identity-claim signing key (ADR-0049)..."
+IDENTITY_CLAIM_SECRET_ARN=$(cfn_output "ADTAgentCoreStack" "IdentityClaimKeyArn" 2>/dev/null || echo "")
+[ "$IDENTITY_CLAIM_SECRET_ARN" = "None" ] && IDENTITY_CLAIM_SECRET_ARN=""
+LEGACY_IDENTITY_CLAIM_SECRET="adt/identity-claim-key"
+LEGACY_DELETED=$(aws secretsmanager describe-secret --secret-id "$LEGACY_IDENTITY_CLAIM_SECRET" \
+  --region "$REGION" $_AWS_PROFILE_FLAG --query DeletedDate --output text 2>/dev/null || echo "absent")
+if [ "$LEGACY_DELETED" = "None" ]; then
+  if aws secretsmanager delete-secret --secret-id "$LEGACY_IDENTITY_CLAIM_SECRET" \
+       --recovery-window-in-days 7 --region "$REGION" $_AWS_PROFILE_FLAG > /dev/null 2>&1; then
+    echo "    Retired HMAC secret $LEGACY_IDENTITY_CLAIM_SECRET scheduled for deletion (7-day recovery window)."
   else
-    IDENTITY_CLAIM_SECRET_ARN=""
-    echo "    ⚠️  Could not create $IDENTITY_CLAIM_SECRET_NAME — continuing without it."
-    echo "        Interactive turns will attach no identity claim; systems with"
-    echo "        SYSTEM_REQUIRED_GROUP set would deny. Re-run deploy to retry."
+    echo "    WARNING: could not schedule $LEGACY_IDENTITY_CLAIM_SECRET for deletion; no role reads it, delete it by hand."
   fi
 fi
-[ "$IDENTITY_CLAIM_SECRET_ARN" = "None" ] && IDENTITY_CLAIM_SECRET_ARN=""
+if [ -n "$IDENTITY_CLAIM_SECRET_ARN" ]; then
+  echo "    KMS key: $IDENTITY_CLAIM_SECRET_ARN"
+else
+  echo "    WARNING: ADTAgentCoreStack has no IdentityClaimKeyArn output. Interactive turns"
+  echo "        will attach no identity claim; systems with SYSTEM_REQUIRED_GROUP set deny."
+fi
 
 # ── 2c. Orchestrator AgentCore Runtime (VPC mode, AZ-resilient) ─────────────
 # The adt_orchestrator runtime is created imperatively here, NOT by CDK. AgentCore
@@ -1545,7 +1565,11 @@ fi
 # (agents/config.py:_discover_orchestrator_arn), so no SSM/env wiring from CDK is needed.
 echo ""
 echo "==> [2c] Creating orchestrator AgentCore Runtime (VPC mode)..."
-RUNTIME_ROLE=$(cfn_output "ADTAgentCoreStack" "RuntimeRoleArn" 2>/dev/null || echo "")
+# The orchestrator's OWN role (audit 04/#4): the shared runtime role's grants
+# plus kms:Sign on the identity-claim key, which no system-agent runtime has.
+# An existing orchestrator moves to it on this update (the driver re-sends
+# roleArn).
+RUNTIME_ROLE=$(cfn_output "ADTAgentCoreStack" "OrchestratorRuntimeRoleArn" 2>/dev/null || echo "")
 GW_ID=$(cfn_output "ADTAgentCoreStack" "GatewayId" 2>/dev/null || echo "")
 GW_URL=$(cfn_output "ADTAgentCoreStack" "GatewayUrl" 2>/dev/null || echo "")
 GRAPH_ID=$(cfn_output "ADTDatabaseStack" "NeptuneGraphId" 2>/dev/null || echo "")
